@@ -519,7 +519,11 @@ class Qwen2ForCausalLM(
         )
 
         if get_pp_group().is_last_rank:
-            if config.tie_word_embeddings:
+            tie_word_embeddings = getattr(
+                config, 'tie_word_embeddings',
+                getattr(vllm_config.model_config.hf_config,
+                        'tie_word_embeddings', False))
+            if tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
             else:
                 self.lm_head = ParallelLMHead(
@@ -562,6 +566,6 @@ class Qwen2ForCausalLM(
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(
             self,
-            skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None),
+            skip_prefixes=(["lm_head."] if getattr(self.config, 'tie_word_embeddings', False) else None),
         )
         return loader.load_weights(weights)
