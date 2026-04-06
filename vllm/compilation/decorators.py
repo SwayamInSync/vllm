@@ -549,7 +549,8 @@ def _support_torch_compile(
 
             # Hash-level dir; shared across ranks on the same node.
             self.compilation_config.local_cache_dir = cache_dir
-            inductor_cache = os.path.join(cache_dir, "inductor_cache")
+            dev = torch.accelerator.current_device_index()
+            inductor_cache = os.path.join(cache_dir, f"inductor_cache_dev{dev}")
             os.makedirs(inductor_cache, exist_ok=True)
             # Process-wide: post-load execution, CUDA-graph capture, and later
             # autotune/recompile all need to write under {hash}/inductor_cache/.
@@ -559,7 +560,8 @@ def _support_torch_compile(
 
             rank = self.vllm_config.parallel_config.rank
             dp_rank = self.vllm_config.parallel_config.data_parallel_index
-            cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}")
+            cache_dir = os.path.join(cache_dir,
+                                     f"rank_{rank}_{dp_rank}_dev{dev}")
             aot_compilation_path = os.path.join(cache_dir, "model")
             if not envs.VLLM_DISABLE_COMPILE_CACHE:
                 loaded_fn = _try_load_aot_compiled_fn(self, aot_compilation_path)
