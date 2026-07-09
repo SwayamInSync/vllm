@@ -143,14 +143,53 @@ class AsyncLLM(EngineClient):
         )
 
         # EngineCore (starts the engine in background process).
-        self.engine_core = EngineCoreClient.make_async_mp_client(
-            vllm_config=vllm_config,
-            executor_class=executor_class,
-            log_stats=self.log_stats,
-            client_addresses=client_addresses,
-            client_count=client_count,
-            client_index=client_index,
-        )
+        import os as _os
+
+        if _os.environ.get("VLLM_FT_INPROC", "0") == "1":
+            # Free-threading research path: run EngineCore in this process on a
+            # dedicated step thread instead of a subprocess (no ZMQ/msgpack).
+            from vllm.v1.engine.async_inproc_client import AsyncInprocClient
+
+            self.engine_core = AsyncInprocClient(
+                vllm_config=vllm_config,
+                executor_class=executor_class,
+                log_stats=self.log_stats,
+                client_addresses=client_addresses,
+                client_count=client_count,
+                client_index=client_index,
+            )
+        else:
+            self.engine_core = EngineCoreClient.make_async_mp_client(
+                vllm_config=vllm_config,
+                executor_class=executor_class,
+                log_stats=self.log_stats,
+                client_addresses=client_addresses,
+                client_count=client_count,
+                client_index=client_index,
+            )
+
+        # Free-threaded sharded frontend: replace the single OutputProcessor
+        # with N per-engine shards, each on its own handler thread. Requires the
+        # in-process engine client with matching engine count. Off by default.
+        self._ft_sharded = False
+        _shards = int(_os.environ.get("VLLM_FT_FRONTEND_SHARDS", "0") or "0")
+        if _shards > 1 and getattr(self.engine_core, "sharded_frontend", False):
+            if self.engine_core.num_engines != _shards:
+                raise ValueError(
+                    f"VLLM_FT_FRONTEND_SHARDS={_shards} must equal "
+                    f"VLLM_FT_INPROC_ENGINES={self.engine_core.num_engines}."
+                )
+            from vllm.v1.engine.ft_sharded_frontend import ShardedOutputProcessor
+
+            self.output_processor = ShardedOutputProcessor(
+                self.engine_core,
+                renderer.tokenizer,
+                log_stats=self.log_stats,
+                stream_interval=self.vllm_config.scheduler_config.stream_interval,
+                tracing_enabled=tracing_endpoint is not None,
+                num_shards=_shards,
+            )
+            self._ft_sharded = True
 
         # Loggers.
         self.logger_manager: StatLoggerManager | None = None
@@ -406,10 +445,19 @@ class AsyncLLM(EngineClient):
         queue: RequestOutputCollector,
     ):
         # Add the request to OutputProcessor (this process).
-        self.output_processor.add_request(request, prompt, parent_req, index, queue)
-
-        # Add the EngineCoreRequest to EngineCore (separate process).
-        await self.engine_core.add_request_async(request)
+        if self._ft_sharded:
+            # Sharded frontend: register in the chosen shard and route the
+            # EngineCoreRequest to the SAME in-process engine.
+            engine_idx = self.output_processor.add_request(
+                request, prompt, parent_req, index, queue
+            )
+            await self.engine_core.add_request_async(request, engine_index=engine_idx)
+        else:
+            self.output_processor.add_request(
+                request, prompt, parent_req, index, queue
+            )
+            # Add the EngineCoreRequest to EngineCore (separate process).
+            await self.engine_core.add_request_async(request)
 
         if self.log_requests:
             logger.info("Added request %s.", request.request_id)
@@ -634,10 +682,34 @@ class AsyncLLM(EngineClient):
             if q is not None:
                 q.close()
 
+    def _ft_shard_error(self, exc: BaseException) -> None:
+        """Mark the sharded-frontend sentinel failed (called from a shard thread)."""
+        fut = self.output_handler
+        loop = getattr(self, "_ft_loop", None)
+        if fut is None or loop is None:
+            return
+
+        def _set():
+            if not fut.done():
+                fut.set_exception(exc)
+
+        loop.call_soon_threadsafe(_set)
+
     def _run_output_handler(self):
         """Background loop: pulls from EngineCore and pushes to AsyncStreams."""
 
         if self.output_handler is not None:
+            return
+
+        if self._ft_sharded:
+            # Sharded frontend: N per-engine handler threads run
+            # process_outputs off the event loop. Start the engine step threads
+            # from the loop FIRST (they capture the loop), then the shard
+            # handler threads. A sentinel future keeps is_running() correct.
+            self._ft_loop = asyncio.get_running_loop()
+            self.engine_core.ensure_started()
+            self.output_handler = self._ft_loop.create_future()
+            self.output_processor.start(error_cb=self._ft_shard_error)
             return
 
         # Ensure that the task doesn't have a circular ref back to the AsyncLLM
