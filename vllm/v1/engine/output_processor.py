@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import os
 from collections import defaultdict, deque
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -41,6 +43,11 @@ from vllm.v1.metrics.stats import (
 # shared empty CPU tensor used as a placeholder pooling output
 EMPTY_CPU_TENSOR = torch.empty(0, device="cpu")
 
+# When the free-threaded sharded frontend runs process_outputs on worker
+# threads (VLLM_FT_FRONTEND_SHARDS > 1), RequestOutputCollector.put is called
+# off the event loop and must marshal the ready-event set back onto the loop.
+_FT_THREADSAFE_COLLECTOR = int(os.environ.get("VLLM_FT_FRONTEND_SHARDS", "0") or "0") > 1
+
 
 class RequestOutputCollector:
     """
@@ -59,21 +66,48 @@ class RequestOutputCollector:
 
         self._input_stream_task: asyncio.Task | None = None
 
+        # Free-threaded frontend: when process_outputs runs on a worker thread
+        # (VLLM_FT_FRONTEND_SHARDS), put() is called off the event loop, so
+        # ``ready.set()`` must be scheduled on the loop thread. Capture the loop
+        # lazily; when None (default single-thread path) put() behaves exactly
+        # as before.
+        self._loop: asyncio.AbstractEventLoop | None = None
+        if _FT_THREADSAFE_COLLECTOR:
+            try:
+                self._loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._loop = None
+
     def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
-        """Non-blocking put operation."""
+        """Non-blocking put operation.
+
+        Thread-safe when a running loop was captured (free-threaded sharded
+        frontend): the ready-event set is marshalled onto the loop thread while
+        the (idempotent) output merge happens on the caller. In the default
+        path ``self._loop`` is None and this is the original in-loop behaviour.
+        """
         if self.output is None or isinstance(output, Exception):
             self.output = output
-            self.ready.set()
+            self._signal_ready()
         elif isinstance(self.output, RequestOutput) and isinstance(
             output, RequestOutput
         ):
             # This ensures that request outputs with different request indexes
             # (if n > 1) do not override each other.
             self.output.add(output, aggregate=self.aggregate)
+            self._signal_ready()
         elif isinstance(self.output, PoolingRequestOutput) and isinstance(
             output, PoolingRequestOutput
         ):
             self.output = output
+            self._signal_ready()
+
+    def _signal_ready(self) -> None:
+        loop = self._loop
+        if loop is None:
+            self.ready.set()
+        else:
+            loop.call_soon_threadsafe(self.ready.set)
 
     async def get(self) -> RequestOutput | PoolingRequestOutput:
         """Get operation blocks on put event."""
@@ -434,6 +468,27 @@ class OutputProcessor:
         self.lora_states = LoRARequestStates(log_stats)
         self.tracing_enabled = tracing_enabled
 
+        # --- Free-threaded frontend optimization -----------------------------
+        # Under free-threaded CPython (GIL off), the per-request CPU work in
+        # process_outputs (incremental detokenization + logprobs + RequestOutput
+        # construction) is embarrassingly parallel across requests in a batch.
+        # When VLLM_FT_THREADED_OUTPUT=1, fan that work across a thread pool so
+        # the single frontend thread stops being the bottleneck at large batch /
+        # multi-engine aggregate load. No-op (falls back to the serial path) for
+        # small batches or when the flag is unset. This is a research toggle for
+        # the free-threading investigation; on a GIL build it will not scale and
+        # should be left off.
+        self._ft_pool: ThreadPoolExecutor | None = None
+        self._ft_min_batch = int(os.environ.get("VLLM_FT_OUTPUT_MIN_BATCH", "16") or "16")
+        if os.environ.get("VLLM_FT_THREADED_OUTPUT", "0") == "1":
+            workers = int(os.environ.get("VLLM_FT_OUTPUT_THREADS", "0") or "0")
+            if workers <= 0:
+                workers = os.cpu_count() or 1
+            self._ft_workers = workers
+            self._ft_pool = ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="ft-outproc"
+            )
+
     def get_num_unfinished_requests(self):
         return len(self.request_states)
 
@@ -574,6 +629,230 @@ class OutputProcessor:
             req_state.input_chunk_queue.append(update)
 
     def process_outputs(
+        self,
+        engine_core_outputs: list[EngineCoreOutput],
+        engine_core_timestamp: float | None = None,
+        iteration_stats: IterationStats | None = None,
+    ) -> OutputProcessorOutput:
+        """Dispatch to the serial or free-threaded batch processor.
+
+        When the free-threaded optimization is enabled (VLLM_FT_THREADED_OUTPUT=1)
+        and the batch is large enough to amortize thread hand-off, the
+        per-request CPU work is fanned across a thread pool
+        (``_process_outputs_threaded``). Otherwise the original serial path
+        (``_process_outputs_serial``) is used. Both produce identical outputs.
+        """
+        if (
+            self._ft_pool is not None
+            and len(engine_core_outputs) >= self._ft_min_batch
+        ):
+            return self._process_outputs_threaded(
+                engine_core_outputs, engine_core_timestamp, iteration_stats
+            )
+        return self._process_outputs_serial(
+            engine_core_outputs, engine_core_timestamp, iteration_stats
+        )
+
+    # ------------------------------------------------------------------
+    # Free-threaded batch output processing
+    # ------------------------------------------------------------------
+
+    def _ft_simple(
+        self, req_state: "RequestState | None", eco: EngineCoreOutput
+    ) -> bool:
+        """True if this request's CPU work can run in a worker thread.
+
+        Excludes pooling requests and parallel-sampling children (whose
+        make_request_output touches shared ParentRequest state); those fall
+        back to serial handling inside the post-pass.
+        """
+        return (
+            req_state is not None
+            and req_state.detokenizer is not None
+            and req_state.parent_req is None
+            and eco.pooling_output is None
+        )
+
+    def _process_one_cpu(
+        self, engine_core_output: EngineCoreOutput, req_state: "RequestState"
+    ):
+        """Per-request CPU work safe to run off the main thread.
+
+        Touches only this request's own detokenizer / logprobs_processor /
+        RequestState fields, so it is independent across requests in a batch.
+        Returns the (possibly stop-string-adjusted) finish info and the built
+        RequestOutput (or None). Does NOT mutate any OutputProcessor-shared
+        structure; that is done serially in the post-pass.
+        """
+        new_token_ids = engine_core_output.new_token_ids
+        finish_reason = engine_core_output.finish_reason
+        stop_reason = engine_core_output.stop_reason
+        assert req_state.detokenizer is not None
+        assert req_state.logprobs_processor is not None
+        # 2) Detokenize + stop-string check.
+        stop_string = req_state.detokenizer.update(
+            new_token_ids, finish_reason == FinishReason.STOP
+        )
+        if stop_string:
+            finish_reason = FinishReason.STOP
+            stop_reason = stop_string
+        # 3) Logprobs.
+        req_state.logprobs_processor.update_from_output(engine_core_output)
+        # 4) Build the RequestOutput object.
+        request_output = req_state.make_request_output(
+            new_token_ids,
+            engine_core_output.pooling_output,
+            finish_reason,
+            stop_reason,
+            engine_core_output.kv_transfer_params,
+        )
+        return finish_reason, stop_reason, request_output
+
+    def _process_outputs_threaded(
+        self,
+        engine_core_outputs: list[EngineCoreOutput],
+        engine_core_timestamp: float | None = None,
+        iteration_stats: IterationStats | None = None,
+    ) -> OutputProcessorOutput:
+        """Free-threaded variant of process_outputs.
+
+        Pass 1 (parallel): run the heavy per-request CPU (detokenize + logprobs
+        + RequestOutput construction) for every "simple" request across the
+        thread pool. Pass 2 (serial): apply all shared-state mutations (stats
+        aggregation, per-request queue puts, finish/abort bookkeeping) in batch
+        order, mirroring the serial loop exactly. Parallel-sampling / pooling
+        requests fall back to full serial handling in pass 2.
+        """
+        assert self._ft_pool is not None
+        n = len(engine_core_outputs)
+        req_states = [
+            self.request_states.get(eco.request_id) for eco in engine_core_outputs
+        ]
+        simple = [
+            self._ft_simple(rs, eco)
+            for rs, eco in zip(req_states, engine_core_outputs)
+        ]
+
+        def worker(lo: int, hi: int):
+            # Process a contiguous chunk of the batch in one worker thread so
+            # thread hand-off is paid once per chunk, not once per request.
+            out = []
+            for i in range(lo, hi):
+                if simple[i]:
+                    out.append(
+                        self._process_one_cpu(
+                            engine_core_outputs[i], req_states[i]
+                        )
+                    )
+                else:
+                    out.append(None)
+            return lo, out
+
+        # Pass 1: parallel CPU, one task per worker over a contiguous chunk.
+        precomputed: list = [None] * n
+        workers = min(self._ft_workers, n)
+        step = (n + workers - 1) // workers
+        futures = [
+            self._ft_pool.submit(worker, lo, min(lo + step, n))
+            for lo in range(0, n, step)
+        ]
+        for f in futures:
+            lo, out = f.result()
+            precomputed[lo : lo + len(out)] = out
+
+        # Pass 2: serial shared-state mutation (batch order preserved).
+        request_outputs: list[RequestOutput | PoolingRequestOutput] = []
+        reqs_to_abort: list[str] = []
+        for i, engine_core_output in enumerate(engine_core_outputs):
+            req_state = req_states[i]
+            if req_state is None:
+                # Ignore output for already-aborted request.
+                continue
+
+            # 1) Stats.
+            self._update_stats_from_output(
+                req_state, engine_core_output, engine_core_timestamp, iteration_stats
+            )
+
+            new_token_ids = engine_core_output.new_token_ids
+            pooling_output = engine_core_output.pooling_output
+            kv_transfer_params = engine_core_output.kv_transfer_params
+            if engine_core_output.routed_experts is not None:
+                req_state.routed_experts_chunks.append(
+                    engine_core_output.routed_experts
+                )
+
+            if req_state.is_prefilling:
+                if engine_core_output.prefill_stats is not None:
+                    req_state.num_cached_tokens = (
+                        engine_core_output.prefill_stats.num_cached_tokens
+                    )
+                req_state.is_prefilling = False
+
+            pc = precomputed[i]
+            if pc is not None:
+                # Reuse the parallel-computed detok/logprobs/output.
+                finish_reason, stop_reason, request_output = pc
+            else:
+                # Fallback: full per-request work serially (pooling / parallel
+                # sampling), identical to the serial loop.
+                finish_reason = engine_core_output.finish_reason
+                stop_reason = engine_core_output.stop_reason
+                if pooling_output is None:
+                    assert req_state.detokenizer is not None
+                    assert req_state.logprobs_processor is not None
+                    stop_string = req_state.detokenizer.update(
+                        new_token_ids, finish_reason == FinishReason.STOP
+                    )
+                    if stop_string:
+                        finish_reason = FinishReason.STOP
+                        stop_reason = stop_string
+                    req_state.logprobs_processor.update_from_output(
+                        engine_core_output
+                    )
+                request_output = req_state.make_request_output(
+                    new_token_ids,
+                    pooling_output,
+                    finish_reason,
+                    stop_reason,
+                    kv_transfer_params,
+                )
+
+            if request_output is not None:
+                if req_state.streaming_input:
+                    request_output.finished = False
+                if req_state.queue is not None:
+                    req_state.queue.put(request_output)
+                else:
+                    request_outputs.append(request_output)
+
+            # Free completed requests.
+            if finish_reason is not None:
+                if req_state.streaming_input:
+                    if req_state.input_chunk_queue:
+                        update = req_state.input_chunk_queue.popleft()
+                        req_state.apply_streaming_update(update)
+                    else:
+                        req_state.input_chunk_queue = None
+                else:
+                    self._finish_request(req_state)
+                    if not engine_core_output.finished:
+                        reqs_to_abort.append(engine_core_output.request_id)
+
+                    self._update_stats_from_finished(
+                        req_state, finish_reason, iteration_stats
+                    )
+                    if self.tracing_enabled:
+                        self.do_tracing(
+                            engine_core_output, req_state, iteration_stats
+                        )
+
+        return OutputProcessorOutput(
+            request_outputs=request_outputs,
+            reqs_to_abort=reqs_to_abort,
+        )
+
+    def _process_outputs_serial(
         self,
         engine_core_outputs: list[EngineCoreOutput],
         engine_core_timestamp: float | None = None,
