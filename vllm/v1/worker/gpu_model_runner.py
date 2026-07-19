@@ -4,6 +4,7 @@
 import functools
 import gc
 import itertools
+import os
 import threading
 import time
 from collections import defaultdict
@@ -233,6 +234,26 @@ PerLayerAttnMetadata: TypeAlias = list[AttnMetadataDict] | AttnMetadataDict
 
 
 # Wrapper for ModelRunnerOutput to support overlapped execution.
+def _make_async_copy_event() -> "torch.Event":
+    """Create the GPU->CPU copy-stream synchronization event.
+
+    ``event.synchronize()`` on a default CUDA event busy-waits: the CPU spins in
+    ``cudaEventSynchronize`` (visible as ``clock_gettime`` self-time when
+    profiled) until the copy completes. Under free-threaded multi-engine serving
+    that means every engine step-thread pins a core while its GPU work runs,
+    starving the parallel frontend/output threads and adding cross-thread
+    contention. With ``VLLM_FT_BLOCKING_CUDA_EVENT=1`` use a blocking-sync event
+    so the waiting thread sleeps instead of spinning, freeing the core. Default
+    off: the stock spinning event is preserved unchanged.
+    """
+    if (
+        os.environ.get("VLLM_FT_BLOCKING_CUDA_EVENT", "0") == "1"
+        and torch.cuda.is_available()
+    ):
+        return torch.cuda.Event(blocking=True)
+    return torch.Event()
+
+
 class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
     def __init__(
         self,
@@ -248,7 +269,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         self._invalid_req_indices = invalid_req_indices
 
         # Event on the copy stream so we can synchronize the non-blocking copy.
-        self.async_copy_ready_event = torch.Event()
+        self.async_copy_ready_event = _make_async_copy_event()
 
         # Keep a reference to the device tensor to avoid it being
         # deallocated until we finish copying it to the host.
@@ -369,7 +390,7 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
         self._model_runner_output = model_runner_output
 
         # Event on the copy stream so we can synchronize the non-blocking copy.
-        self.async_copy_ready_event = torch.Event()
+        self.async_copy_ready_event = _make_async_copy_event()
 
         # Keep a reference to the device tensors to avoid them being
         # deallocated until we finish copying it to the host.
