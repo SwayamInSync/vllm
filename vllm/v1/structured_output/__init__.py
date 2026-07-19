@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 import multiprocessing
+import os
+import sys
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING
@@ -60,6 +62,17 @@ class StructuredOutputManager:
 
         max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
         self.fill_bitmask_parallel_threshold = 128
+        # Free-threading: xgrammar's per-step ``fill_next_token_bitmask`` is
+        # GIL-bound (microsecond C++ calls that do not release the GIL), so the
+        # parallel-fill path in ``grammar_bitmask`` is a pessimization under a
+        # GIL build but a large (measured 3.5-7x) win under free-threading.
+        # ``VLLM_FT_FILLMASK_THRESHOLD`` lets the thread pool engage at smaller
+        # batch sizes; it is honored only when the GIL is actually disabled, so
+        # stock GIL builds keep their existing behavior unchanged.
+        _ft_thresh = os.environ.get("VLLM_FT_FILLMASK_THRESHOLD", "")
+        _gil_on = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
+        if _ft_thresh and not _gil_on:
+            self.fill_bitmask_parallel_threshold = max(0, int(_ft_thresh))
         if self.fill_bitmask_parallel_threshold < max_batch_size:
             self.fill_bitmask_parallel_batch_size = 16
             # Use:
