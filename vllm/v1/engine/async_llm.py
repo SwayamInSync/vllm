@@ -975,13 +975,27 @@ class AsyncLLM(EngineClient):
             raise self.dead_error
 
     async def start_profile(self, profile_prefix: str | None = None) -> None:
-        coros = [self.engine_core.profile_async(True, profile_prefix)]
+        # Free-threaded in-proc serving runs the frontend profiler and the
+        # per-engine worker profilers in ONE process. torch/Kineto keeps a
+        # process-global profiling session, so those torch profilers cannot
+        # coexist (the second to start fails with "Can't disable Kineto
+        # profiler when it's not running"). VLLM_FT_PROFILE_FRONTEND_ONLY=1
+        # collects only the AsyncLLM (frontend) CPU trace, which under
+        # free-threading captures every thread in the process (event loop +
+        # frontend shard threads + engine step threads' CPU-side ops).
+        _frontend_only = os.environ.get("VLLM_FT_PROFILE_FRONTEND_ONLY", "0") == "1"
+        coros = []
+        if not _frontend_only:
+            coros.append(self.engine_core.profile_async(True, profile_prefix))
         if self.profiler is not None:
             coros.append(asyncio.to_thread(self.profiler.start))
         await asyncio.gather(*coros)
 
     async def stop_profile(self) -> None:
-        coros = [self.engine_core.profile_async(False)]
+        _frontend_only = os.environ.get("VLLM_FT_PROFILE_FRONTEND_ONLY", "0") == "1"
+        coros = []
+        if not _frontend_only:
+            coros.append(self.engine_core.profile_async(False))
         if self.profiler is not None:
             coros.append(asyncio.to_thread(self.profiler.stop))
         await asyncio.gather(*coros)
