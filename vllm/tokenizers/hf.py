@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
 import copy
+import os
 import queue
+import threading
 from pathlib import Path
 from typing import TypeAlias, TypeVar
 
@@ -45,8 +47,32 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
     for _ in range(copies):
         tokenizer_pool.put(copy.deepcopy(og_tokenizer))
 
+    # Free-threaded fast path (gated, default-off): when a small fixed set of
+    # long-lived worker threads drives detokenization (the FT sharded frontend
+    # and the serialization pool), routing every public call through a shared
+    # ``queue.Queue`` costs a blocking ``get_nowait``/``put`` pair per call --
+    # the ``put`` re-acquires the queue's ``not_full`` condition and issues a
+    # ``notify()`` on every token. Profiling the FT frontend showed this pool
+    # ``put`` as the single hottest raw line on the shard threads. Under
+    # free-threading we can instead give each thread its own private tokenizer
+    # copy (``threading.local``) and never touch the shared queue at all. This
+    # trades one deep-copied tokenizer per calling thread (bounded by the fixed
+    # worker-thread count) for zero cross-thread synchronization. Off by default;
+    # when unset the shared-pool behaviour below is preserved exactly.
+    _use_threadlocal = (
+        int(os.environ.get("VLLM_FT_TOKENIZER_THREADLOCAL", "0") or "0") > 0
+    )
+    _tls = threading.local()
+
     @contextlib.contextmanager
     def _borrow_from_pool():
+        if _use_threadlocal:
+            tok = getattr(_tls, "tok", None)
+            if tok is None:
+                tok = copy.deepcopy(og_tokenizer)
+                _tls.tok = tok
+            yield tok
+            return
         try:
             tok = tokenizer_pool.get_nowait()
             yield tok
