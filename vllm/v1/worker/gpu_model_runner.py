@@ -6309,8 +6309,30 @@ class GPUModelRunner(
         # Use a temporary pool for profiling to avoid fragmentation in the main pool.
         profiling_pool = current_platform.graph_pool_handle()
         original_pools: dict[int, Any] = {}
-        all_wrappers = list(CUDAGraphWrapper._all_instances) + list(
-            BreakableCUDAGraphWrapper._all_instances
+        # Free-threaded in-process multi-engine serving builds several engines
+        # (each pinned to its own cuda:i) in ONE process. CUDA-graph capture
+        # bookkeeping (_all_instances / clear_all_graphs) is process-global and
+        # single-engine-assumed, so building engine i would clear the graphs
+        # engine <i already captured. Scope the bookkeeping to THIS engine's
+        # device. Gated; default None keeps stock process-wide behavior.
+        _ft_cg_dev = (
+            self.device
+            if os.environ.get("VLLM_FT_PERDEVICE_CUDAGRAPH") == "1"
+            else None
+        )
+
+        def _ft_scope_wrappers(wrappers: list[Any]) -> list[Any]:
+            if _ft_cg_dev is None:
+                return wrappers
+            return [
+                w
+                for w in wrappers
+                if w.vllm_config.device_config.device == _ft_cg_dev
+            ]
+
+        all_wrappers = _ft_scope_wrappers(
+            list(CUDAGraphWrapper._all_instances)
+            + list(BreakableCUDAGraphWrapper._all_instances)
         )
         for instance in all_wrappers:
             original_pools[id(instance)] = instance.graph_pool
@@ -6362,10 +6384,11 @@ class GPUModelRunner(
                 )
 
         set_cudagraph_capturing_enabled(False)
-        CUDAGraphWrapper.clear_all_graphs()
-        BreakableCUDAGraphWrapper.clear_all_graphs()
-        all_wrappers = list(CUDAGraphWrapper._all_instances) + list(
-            BreakableCUDAGraphWrapper._all_instances
+        CUDAGraphWrapper.clear_all_graphs(device=_ft_cg_dev)
+        BreakableCUDAGraphWrapper.clear_all_graphs(device=_ft_cg_dev)
+        all_wrappers = _ft_scope_wrappers(
+            list(CUDAGraphWrapper._all_instances)
+            + list(BreakableCUDAGraphWrapper._all_instances)
         )
         for instance in all_wrappers:
             if id(instance) in original_pools:
