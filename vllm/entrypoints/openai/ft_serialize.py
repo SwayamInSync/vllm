@@ -22,10 +22,13 @@ import asyncio
 import functools
 import os
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, TypeVar
 
 _SHARDS = int(os.environ.get("VLLM_FT_SERIALIZE_SHARDS", "0") or "0")
+
+_T = TypeVar("_T")
 
 #: True when serialization offload is enabled. Call sites branch on this so the
 #: default path calls ``model_dump_json`` directly (no coroutine, no executor).
@@ -56,3 +59,22 @@ async def dump_json(obj: Any, **kwargs: Any) -> str:
     return await loop.run_in_executor(
         _get_pool(), functools.partial(obj.model_dump_json, **kwargs)
     )
+
+
+async def run_in_pool(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
+    """Run ``fn(*args, **kwargs)`` on the shared FT serialization pool.
+
+    Generalises :func:`dump_json`: instead of offloading only the final
+    ``model_dump_json`` call, the caller can offload the *entire* per-chunk
+    response-building unit -- building the logprobs payload, constructing the
+    pydantic response model (which runs the ``__log_extra_fields__`` validator),
+    and serializing it -- as one hop. That moves the dominant per-token frontend
+    CPU work (the logprobs build, ~3.4x the raw serialize cost with logprobs)
+    off the single event-loop thread so concurrent streams build in parallel
+    under free-threading. Only called when :data:`OFFLOAD` is True; the default
+    path invokes ``fn`` directly with no coroutine or executor hop.
+    """
+    loop = asyncio.get_running_loop()
+    if args or kwargs:
+        fn = functools.partial(fn, *args, **kwargs)
+    return await loop.run_in_executor(_get_pool(), fn)
