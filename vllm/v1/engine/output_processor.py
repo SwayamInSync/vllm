@@ -3,6 +3,7 @@
 
 import asyncio
 import os
+import threading
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -49,6 +50,26 @@ EMPTY_CPU_TENSOR = torch.empty(0, device="cpu")
 _FT_THREADSAFE_COLLECTOR = int(os.environ.get("VLLM_FT_FRONTEND_SHARDS", "0") or "0") > 1
 
 
+class _NullCtx:
+    """No-op context manager for the default single-event-loop path.
+
+    The threaded sharded frontend guards the collector with a real lock; the
+    default asyncio path needs no locking, so it uses this shared no-op ctx to
+    keep ``put``/``get`` allocation- and lock-free (behaviour unchanged).
+    """
+
+    __slots__ = ()
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+_NULL_CTX = _NullCtx()
+
+
 class RequestOutputCollector:
     """
     Collects streamed RequestOutputs per individual request,
@@ -78,28 +99,39 @@ class RequestOutputCollector:
             except RuntimeError:
                 self._loop = None
 
+        # Under the sharded frontend, put() runs on a worker thread while get()
+        # runs on the loop thread, so the read-modify-write of ``self.output``
+        # must be atomic across threads. A real lock is used only in that mode;
+        # the default path uses a no-op ctx (zero overhead, behaviour unchanged).
+        self._lock = threading.Lock() if _FT_THREADSAFE_COLLECTOR else _NULL_CTX
+
     def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
         """Non-blocking put operation.
 
         Thread-safe when a running loop was captured (free-threaded sharded
-        frontend): the ready-event set is marshalled onto the loop thread while
-        the (idempotent) output merge happens on the caller. In the default
-        path ``self._loop`` is None and this is the original in-loop behaviour.
+        frontend): the ``self.output`` read-modify-write is done under a lock so
+        it cannot race a concurrent get() on the loop thread nulling it, and the
+        ready-event set is marshalled onto the loop thread. In the default path
+        the lock is a no-op ctx and this is the original in-loop behaviour.
         """
-        if self.output is None or isinstance(output, Exception):
-            self.output = output
-            self._signal_ready()
-        elif isinstance(self.output, RequestOutput) and isinstance(
-            output, RequestOutput
-        ):
-            # This ensures that request outputs with different request indexes
-            # (if n > 1) do not override each other.
-            self.output.add(output, aggregate=self.aggregate)
-            self._signal_ready()
-        elif isinstance(self.output, PoolingRequestOutput) and isinstance(
-            output, PoolingRequestOutput
-        ):
-            self.output = output
+        signal = False
+        with self._lock:
+            if self.output is None or isinstance(output, Exception):
+                self.output = output
+                signal = True
+            elif isinstance(self.output, RequestOutput) and isinstance(
+                output, RequestOutput
+            ):
+                # This ensures that request outputs with different request
+                # indexes (if n > 1) do not override each other.
+                self.output.add(output, aggregate=self.aggregate)
+                signal = True
+            elif isinstance(self.output, PoolingRequestOutput) and isinstance(
+                output, PoolingRequestOutput
+            ):
+                self.output = output
+                signal = True
+        if signal:
             self._signal_ready()
 
     def _signal_ready(self) -> None:
@@ -111,20 +143,26 @@ class RequestOutputCollector:
 
     async def get(self) -> RequestOutput | PoolingRequestOutput:
         """Get operation blocks on put event."""
-        while (output := self.output) is None:
+        while True:
+            with self._lock:
+                output = self.output
+                if output is not None:
+                    self.output = None
+                    self.ready.clear()
+            if output is not None:
+                break
             await self.ready.wait()
-        self.output = None
-        self.ready.clear()
         if isinstance(output, Exception):
             raise output
         return output
 
     def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
         """Non-blocking get operation."""
-        output = self.output
-        if output is not None:
-            self.output = None
-            self.ready.clear()
+        with self._lock:
+            output = self.output
+            if output is not None:
+                self.output = None
+                self.ready.clear()
         if isinstance(output, Exception):
             raise output
         return output
