@@ -170,6 +170,12 @@ class AsyncInprocClient:
         client_count: int = 1,
         client_index: int = 0,
     ):
+        if client_addresses or client_count != 1 or client_index != 0:
+            raise ValueError(
+                "AsyncInprocClient supports exactly one API process; "
+                "multi-API launch would duplicate its in-process engines."
+            )
+
         num_engines = int(os.environ.get("VLLM_FT_INPROC_ENGINES", "1") or "1")
         num_engines = max(1, num_engines)
 
