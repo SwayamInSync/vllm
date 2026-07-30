@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import argparse
+import os
 import signal
 import time
 
@@ -39,6 +40,23 @@ Search by using: `--help=<ConfigGroup>` to explore options by section (e.g.,
 --help=ModelConfig, --help=Frontend)
   Use `--help=all` to show all available flags at once.
 """
+
+
+def _validate_ft_frontend_mode(
+    api_server_count: int,
+    *,
+    multi_port: bool = False,
+    rust_frontend: bool = False,
+) -> None:
+    if os.environ.get("VLLM_FT_INPROC", "0") != "1":
+        return
+    if api_server_count > 1 or multi_port or rust_frontend:
+        raise ValueError(
+            "VLLM_FT_INPROC supports exactly one Python API process. "
+            "Multi-API, multi-port, and Rust frontend launch modes do not "
+            "share its local engines. Use --api-server-count 1 and scale "
+            "output processing with VLLM_FT_FRONTEND_SHARDS."
+        )
 
 
 class ServeSubcommand(CLISubcommand):
@@ -135,6 +153,12 @@ class ServeSubcommand(CLISubcommand):
                 args.api_server_count,
             )
             args.api_server_count = 1
+
+        _validate_ft_frontend_mode(
+            args.api_server_count,
+            multi_port=is_multi_port,
+            rust_frontend=bool(envs.VLLM_RUST_FRONTEND_PATH),
+        )
 
         if is_multi_port:
             run_dp_supervisor(args)
