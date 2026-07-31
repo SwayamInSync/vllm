@@ -126,21 +126,6 @@ def apply_forward_context_tls_patch() -> None:
     _FWD_CTX_PATCHED = True
 
 
-class _InprocResources:
-    """Minimal stand-in for the MP client's BackgroundResources.
-
-    AsyncLLM.errored reads ``engine_core.resources.engine_dead``; expose it as
-    True once any in-process engine loop has crashed.
-    """
-
-    def __init__(self, client: "AsyncInprocClient"):
-        self._client = client
-
-    @property
-    def engine_dead(self) -> bool:
-        return self._client._engine_dead()
-
-
 class _Engine:
     """One in-process EngineCore plus its step thread and bookkeeping."""
 
@@ -153,94 +138,75 @@ class _Engine:
         self.exc: BaseException | None = None
 
 
-class AsyncInprocClient:
-    """Async client driving M in-process EngineCores on step threads.
-
-    Implements the subset of the async EngineCoreClient interface that AsyncLLM
-    relies on for serving. Admin/rare operations delegate to engine 0 or fan out
-    to all engines as appropriate.
-    """
+class _InprocEnginePool:
+    """Process-wide EngineCore pool shared by loop-local async clients."""
 
     def __init__(
         self,
         vllm_config,
         executor_class,
         log_stats: bool,
-        client_addresses: dict[str, Any] | None = None,
-        client_count: int = 1,
-        client_index: int = 0,
+        expected_clients: int,
     ):
-        if client_addresses or client_count != 1 or client_index != 0:
-            raise ValueError(
-                "AsyncInprocClient supports exactly one API process; "
-                "multi-API launch would duplicate its in-process engines."
-            )
-
         num_engines = int(os.environ.get("VLLM_FT_INPROC_ENGINES", "1") or "1")
         num_engines = max(1, num_engines)
-
-        # Sharded frontend: when enabled, each engine has its own plain
-        # (thread-safe) output queue consumed by a dedicated frontend
-        # output-handler thread in AsyncLLM, instead of one merged asyncio
-        # queue drained by the single event-loop task. Requires an explicit
-        # per-engine routing decision from AsyncLLM.
-        self._sharded_frontend = (
-            int(os.environ.get("VLLM_FT_FRONTEND_SHARDS", "0") or "0") > 1
-        )
-
         if num_engines > 1:
-            # Concurrent stepping needs a per-thread forward context.
             apply_forward_context_tls_patch()
 
+        self.expected_clients = expected_clients
         self._engines: list[_Engine] = []
-        for i in range(num_engines):
+        for index in range(num_engines):
             core = self._build_engine_core(
-                vllm_config, executor_class, log_stats, i, num_engines
+                vllm_config, executor_class, log_stats, index, num_engines
             )
-            self._engines.append(_Engine(i, core))
+            self._engines.append(_Engine(index, core))
 
-        # StatLoggerManager reads this to know which engine indices we manage.
-        self.engine_ranks_managed = list(range(num_engines))
-
-        self._output_q: asyncio.Queue | None = None
-        # Per-engine plain queues for the sharded-frontend path.
-        self._engine_output_qs: list[queue.Queue] = [
-            queue.Queue() for _ in self._engines
-        ]
-        self._loop: asyncio.AbstractEventLoop | None = None
+        self._clients: dict[int, AsyncInprocClient] = {}
+        self._client_lock = threading.Lock()
+        self._route_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._admin_lock = threading.Lock()
+        self._req_engine: dict[str, int] = {}
+        self._req_owner: dict[str, int] = {}
+        self._owner_submitted = {
+            index: 0 for index in range(expected_clients)
+        }
+        self._supported_tasks: tuple | None = None
         self._started = False
         self._closed = False
-        self._supported_tasks: tuple | None = None
-        # request_id -> engine index, for abort routing + inflight accounting.
-        self._req_engine: dict[str, int] = {}
-        self._route_lock = threading.Lock()
-        self.resources = _InprocResources(self)
 
     @property
     def num_engines(self) -> int:
         return len(self._engines)
 
-    @property
-    def sharded_frontend(self) -> bool:
-        return self._sharded_frontend
+    def register_client(self, client: "AsyncInprocClient") -> None:
+        index = client.client_index
+        if not 0 <= index < self.expected_clients:
+            raise ValueError(
+                f"frontend client index {index} is outside "
+                f"[0, {self.expected_clients})"
+            )
+        with self._client_lock:
+            if index in self._clients:
+                raise ValueError(f"frontend client index {index} is already registered")
+            self._clients[index] = client
 
-    # ------------------------------------------------------------------
-    # Engine construction
-    # ------------------------------------------------------------------
+    def unregister_client(self, client: "AsyncInprocClient") -> int:
+        with self._client_lock:
+            if self._clients.get(client.client_index) is client:
+                del self._clients[client.client_index]
+            return len(self._clients)
 
     def _build_engine_core(
         self, vllm_config, executor_class, log_stats, index, num_engines
     ) -> EngineCore:
-        """Create an EngineCore pinned to cuda:index.
-
-        For the single-engine case we use the config as-is (device already
-        chosen by the normal startup path). For multi-engine we deep-copy the
-        config and set device_config.device = cuda:index so UniProcExecutor
-        binds the right GPU; _ROPE_DICT is cleared to avoid cross-device cache
-        contamination.
-        """
         if num_engines == 1:
-            return EngineCore(vllm_config, executor_class, log_stats)
+            return EngineCore(
+                vllm_config,
+                executor_class,
+                log_stats,
+                include_finished_set=True,
+            )
 
         from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
 
@@ -248,17 +214,17 @@ class AsyncInprocClient:
         cfg.device_config.device = torch.device(f"cuda:{index}")
         torch.cuda.set_device(index)
         _ROPE_DICT.clear()
-        core = EngineCore(cfg, executor_class, log_stats)
+        core = EngineCore(
+            cfg,
+            executor_class,
+            log_stats,
+            include_finished_set=True,
+        )
         self._fix_async_output_thread(core, index)
         return core
 
     @staticmethod
     def _fix_async_output_thread(core: EngineCore, device_index: int) -> None:
-        """Ensure the executor's async-output ThreadPool sets the CUDA device.
-
-        Without this, the async output copy-stream sync runs without the right
-        device context on a multi-GPU in-process setup ("invalid argument").
-        """
         from concurrent.futures import ThreadPoolExecutor
 
         executor = getattr(core, "model_executor", None)
@@ -274,67 +240,47 @@ class AsyncInprocClient:
             initializer=lambda: torch.cuda.set_device(device_index),
         )
 
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
-
-    def _ensure_started(self) -> None:
-        if self._started:
-            return
-        self._loop = asyncio.get_running_loop()
-        self._output_q = asyncio.Queue()
-        for eng in self._engines:
-            eng.thread = threading.Thread(
-                target=self._run_engine_loop,
-                args=(eng,),
-                name=f"ft-inproc-engine-{eng.index}",
-                daemon=True,
-            )
-        self._started = True
-        for eng in self._engines:
-            eng.thread.start()
-
-    def ensure_started(self) -> None:
-        """Public start hook; must be called from the event-loop thread.
-
-        Used by the sharded frontend to start the engine step threads before
-        the (non-loop) shard handler threads begin polling get_output_blocking.
-        """
-        self._ensure_started()
+    def start(self) -> None:
+        with self._lifecycle_lock:
+            if self._closed:
+                raise RuntimeError("in-process engine pool is closed")
+            if self._started:
+                return
+            for eng in self._engines:
+                eng.thread = threading.Thread(
+                    target=self._run_engine_loop,
+                    args=(eng,),
+                    name=f"ft-inproc-engine-{eng.index}",
+                    daemon=True,
+                )
+            self._started = True
+            threads = [eng.thread for eng in self._engines]
+        for thread in threads:
+            assert thread is not None
+            thread.start()
 
     def _run_engine_loop(self, eng: _Engine) -> None:
-        """Engine-step loop for one engine, on its own thread."""
         try:
             if len(self._engines) > 1:
                 torch.cuda.set_device(eng.index)
             core = eng.core
             scheduler = core.scheduler
             while not self._closed:
-                self._drain_input(eng, block=not scheduler.has_unfinished_requests())
+                self._drain_input(eng, block=not scheduler.has_requests())
                 if self._closed:
                     break
-                if not scheduler.has_unfinished_requests():
+                if not scheduler.has_requests():
                     continue
-                outputs, model_executed = core.step_fn()
+                outputs_by_owner, model_executed = core.step_fn()
                 core.post_step(model_executed=model_executed)
-                if not outputs:
+                if not outputs_by_owner:
                     continue
-                eco = outputs.get(0)
-                if eco is not None and (eco.outputs or eco.scheduler_stats):
-                    self._account_finished(eng, eco)
-                    if self._sharded_frontend:
-                        # Deliver to this engine's dedicated frontend handler
-                        # thread via a plain thread-safe queue (no asyncio hop).
-                        self._engine_output_qs[eng.index].put(eco)
-                    else:
-                        self._emit(eco)
-        except BaseException as exc:  # noqa: BLE001 - surface to awaiters
-            logger.exception("AsyncInprocClient engine %d loop failed", eng.index)
+                for owner, outputs in outputs_by_owner.items():
+                    self._dispatch_outputs(eng, owner, outputs)
+        except BaseException as exc:  # noqa: BLE001 - surface to every frontend
+            logger.exception("In-process engine %d loop failed", eng.index)
             eng.exc = exc
-            if self._sharded_frontend:
-                self._engine_output_qs[eng.index].put(exc)
-            else:
-                self._emit(exc)
+            self._deliver_error(exc)
 
     def _drain_input(self, eng: _Engine, block: bool) -> None:
         first = True
@@ -356,24 +302,115 @@ class AsyncInprocClient:
             elif kind is None:
                 return
 
-    def _account_finished(self, eng: _Engine, eco: EngineCoreOutputs) -> None:
-        """Decrement inflight for finished requests routed to this engine."""
-        finished = [o.request_id for o in eco.outputs if o.finished]
-        if not finished:
-            return
+    def _dispatch_outputs(
+        self,
+        eng: _Engine,
+        owner: int,
+        outputs: EngineCoreOutputs,
+    ) -> None:
+        with self._client_lock:
+            client = self._clients.get(owner)
+        if client is None:
+            raise RuntimeError(
+                f"engine {eng.index} produced output for unknown frontend {owner}"
+            )
+
+        output_ids = {output.request_id for output in outputs.outputs}
+        finished_ids = {
+            output.request_id for output in outputs.outputs if output.finished
+        }
+        if outputs.finished_requests:
+            finished_ids.update(outputs.finished_requests)
+
         with self._route_lock:
-            for rid in finished:
-                if self._req_engine.pop(rid, None) is not None:
-                    eng.inflight -= 1
+            for request_id in output_ids | finished_ids:
+                route_owner = self._req_owner.get(request_id)
+                route_engine = self._req_engine.get(request_id)
+                if route_owner != owner or route_engine != eng.index:
+                    raise RuntimeError(
+                        f"request {request_id!r} output route mismatch: "
+                        f"expected frontend={route_owner}, engine={route_engine}; "
+                        f"got frontend={owner}, engine={eng.index}"
+                    )
+            for request_id in finished_ids:
+                self._req_owner.pop(request_id)
+                self._req_engine.pop(request_id)
+                eng.inflight -= 1
 
-    def _emit(self, item) -> None:
-        loop = self._loop
-        q = self._output_q
-        if loop is None or q is None:
-            return
-        loop.call_soon_threadsafe(q.put_nowait, item)
+        outputs.engine_index = eng.index
+        client._deliver(eng.index, outputs)
 
-    def _engine_dead(self) -> bool:
+    def _deliver_error(self, exc: BaseException) -> None:
+        with self._client_lock:
+            clients = list(self._clients.values())
+        for client in clients:
+            client._deliver(0, exc)
+
+    def submit(
+        self,
+        request,
+        owner: int,
+        engine_index: int | None = None,
+    ) -> None:
+        self.start()
+        for eng in self._engines:
+            if eng.exc is not None:
+                raise eng.exc
+        with self._route_lock:
+            request_id = request.request_id
+            existing_engine = self._req_engine.get(request_id)
+            if existing_engine is not None:
+                existing_owner = self._req_owner[request_id]
+                if existing_owner != owner:
+                    raise ValueError(
+                        f"request {request_id!r} belongs to frontend "
+                        f"{existing_owner}, not {owner}"
+                    )
+                if engine_index is not None and engine_index != existing_engine:
+                    raise ValueError(
+                        f"request {request_id!r} continuation changed engine "
+                        f"from {existing_engine} to {engine_index}"
+                    )
+                eng = self._engines[existing_engine]
+                request.client_index = owner
+                eng.input_q.put((_ADD, request))
+                return
+            eng = (
+                self._engines[engine_index]
+                if engine_index is not None
+                else min(self._engines, key=lambda item: item.inflight)
+            )
+            eng.inflight += 1
+            self._req_engine[request_id] = eng.index
+            self._req_owner[request_id] = owner
+            self._owner_submitted[owner] += 1
+            request.client_index = owner
+        eng.input_q.put((_ADD, request))
+
+    def pick_engine(self) -> int:
+        with self._route_lock:
+            return min(self._engines, key=lambda eng: eng.inflight).index
+
+    def request_engine(self, owner: int, request_id: str) -> int | None:
+        with self._route_lock:
+            if self._req_owner.get(request_id) != owner:
+                return None
+            return self._req_engine.get(request_id)
+
+    def abort(self, owner: int, request_ids) -> None:
+        by_engine: dict[int, list[str]] = {}
+        with self._route_lock:
+            for request_id in request_ids:
+                if self._req_owner.get(request_id) != owner:
+                    continue
+                index = self._req_engine.get(request_id)
+                if index is not None:
+                    by_engine.setdefault(index, []).append(request_id)
+        for index, ids in by_engine.items():
+            self._engines[index].core.aborts_queue.put_nowait(ids)
+            self._engines[index].input_q.put((_ABORT, ids))
+
+    def engine_dead(self) -> bool:
         for eng in self._engines:
             if eng.exc is not None:
                 return True
@@ -386,55 +423,216 @@ class AsyncInprocClient:
                 return True
         return False
 
-    # ------------------------------------------------------------------
-    # Async interface used by AsyncLLM
-    # ------------------------------------------------------------------
+    def get_supported_tasks(self) -> tuple:
+        with self._admin_lock:
+            if self._supported_tasks is None:
+                self._supported_tasks = self._engines[0].core.get_supported_tasks()
+            return self._supported_tasks
+
+    def run_all(self, method: str, *args):
+        with self._admin_lock:
+            return [
+                getattr(eng.core, method)(*args)
+                for eng in self._engines
+            ]
+
+    def run_first(self, method: str, *args):
+        with self._admin_lock:
+            return getattr(self._engines[0].core, method)(*args)
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+        for eng in self._engines:
+            eng.input_q.put((None, None))
+        deadline = timeout if timeout is not None else 5.0
+        for eng in self._engines:
+            if eng.thread is not None:
+                eng.thread.join(timeout=deadline)
+        for eng in self._engines:
+            try:
+                eng.core.shutdown()
+            except Exception:
+                logger.exception("EngineCore %d shutdown raised", eng.index)
+        logger.info(
+            "FT frontend request distribution: %s",
+            dict(sorted(self._owner_submitted.items())),
+        )
+
+
+class InprocEnginePoolFactory:
+    """Lazily creates one engine pool and attaches loop-local clients to it."""
+
+    def __init__(self, expected_clients: int, *, manager_owned: bool = False):
+        if expected_clients < 1:
+            raise ValueError("expected_clients must be positive")
+        self.expected_clients = expected_clients
+        self.manager_owned = manager_owned
+        self._lock = threading.Lock()
+        self._pool: _InprocEnginePool | None = None
+
+    def acquire(
+        self,
+        client: "AsyncInprocClient",
+        vllm_config,
+        executor_class,
+        log_stats: bool,
+    ) -> _InprocEnginePool:
+        with self._lock:
+            if self._pool is None:
+                self._pool = _InprocEnginePool(
+                    vllm_config,
+                    executor_class,
+                    log_stats,
+                    self.expected_clients,
+                )
+            return self._pool
+
+    def release(self, client: "AsyncInprocClient", timeout: float | None) -> None:
+        pool: _InprocEnginePool | None = None
+        with self._lock:
+            current = self._pool
+            if current is None:
+                return
+            if current.unregister_client(client) == 0 and not self.manager_owned:
+                pool = current
+                self._pool = None
+        if pool is not None:
+            pool.shutdown(timeout)
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        with self._lock:
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(timeout)
+
+
+class _InprocResources:
+    def __init__(self, client: "AsyncInprocClient"):
+        self._client = client
+
+    @property
+    def engine_dead(self) -> bool:
+        return self._client._pool.engine_dead()
+
+
+class AsyncInprocClient:
+    """Loop-local async view over a shared in-process EngineCore pool.
+
+    Implements the subset of the async EngineCoreClient interface that AsyncLLM
+    relies on for serving. Admin/rare operations delegate to engine 0 or fan out
+    to all engines as appropriate.
+    """
+
+    def __init__(
+        self,
+        vllm_config,
+        executor_class,
+        log_stats: bool,
+        client_addresses: dict[str, Any] | None = None,
+        client_count: int = 1,
+        client_index: int = 0,
+    ):
+        addresses = dict(client_addresses or {})
+        factory = addresses.pop("_ft_pool_factory", None)
+        if addresses:
+            raise ValueError(
+                "AsyncInprocClient does not accept process-client addresses."
+            )
+        if factory is None:
+            if client_count != 1 or client_index != 0:
+                raise ValueError(
+                    "AsyncInprocClient supports exactly one API process unless "
+                    "loop-local clients share an InprocEnginePoolFactory."
+                )
+            factory = InprocEnginePoolFactory(expected_clients=1)
+        elif (
+            not isinstance(factory, InprocEnginePoolFactory)
+            or factory.expected_clients != client_count
+        ):
+            raise ValueError(
+                "threaded frontend client_count must match its shared "
+                "InprocEnginePoolFactory"
+            )
+
+        self.client_index = client_index
+        self._sharded_frontend = (
+            int(os.environ.get("VLLM_FT_FRONTEND_SHARDS", "0") or "0") > 1
+        )
+        self._output_q: asyncio.Queue | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._started = False
+        self._closed = False
+        self._factory = factory
+        self._pool = factory.acquire(
+            self, vllm_config, executor_class, log_stats
+        )
+        self._engine_output_qs: list[queue.Queue] = [
+            queue.Queue() for _ in range(self._pool.num_engines)
+        ]
+        self.engine_ranks_managed = list(range(self._pool.num_engines))
+        self.resources = _InprocResources(self)
+        self._pool.register_client(self)
+
+    @property
+    def num_engines(self) -> int:
+        return self._pool.num_engines
+
+    @property
+    def sharded_frontend(self) -> bool:
+        return self._sharded_frontend
+
+    def _ensure_started(self) -> None:
+        if self._started:
+            return
+        self._loop = asyncio.get_running_loop()
+        self._output_q = asyncio.Queue()
+        self._started = True
+        self._pool.start()
+
+    def ensure_started(self) -> None:
+        self._ensure_started()
+
+    def _deliver(self, engine_index: int, item) -> None:
+        if self._closed:
+            return
+        if self._sharded_frontend:
+            self._engine_output_qs[engine_index].put(item)
+            return
+        loop = self._loop
+        q = self._output_q
+        if loop is None or q is None:
+            return
+        try:
+            loop.call_soon_threadsafe(q.put_nowait, item)
+        except RuntimeError:
+            if not self._closed:
+                raise
 
     async def get_supported_tasks_async(self) -> tuple:
-        if self._supported_tasks is None:
-            self._supported_tasks = self._engines[0].core.get_supported_tasks()
-        return self._supported_tasks
+        return self._pool.get_supported_tasks()
 
     async def add_request_async(self, request, engine_index: int | None = None) -> None:
         self._ensure_started()
-        for eng in self._engines:
-            if eng.exc is not None:
-                raise eng.exc
-        with self._route_lock:
-            if engine_index is not None:
-                # Caller (sharded frontend) chose the engine; keep shard and
-                # engine aligned so a request's outputs return to its shard.
-                eng = self._engines[engine_index]
-            else:
-                # Route to the least-loaded engine (ties -> lowest index).
-                eng = min(self._engines, key=lambda e: e.inflight)
-            eng.inflight += 1
-            self._req_engine[request.request_id] = eng.index
-        eng.input_q.put((_ADD, request))
+        self._pool.submit(request, self.client_index, engine_index)
 
     def pick_engine(self) -> int:
-        """Choose the least-loaded engine index (for sharded-frontend routing).
+        return self._pool.pick_engine()
 
-        The reservation is finalised in add_request_async(engine_index=...); a
-        small transient skew between pick and add is acceptable for balancing.
-        """
-        with self._route_lock:
-            return min(self._engines, key=lambda e: e.inflight).index
+    def get_request_engine(self, request_id: str) -> int | None:
+        return self._pool.request_engine(self.client_index, request_id)
 
     async def get_output_async(self) -> EngineCoreOutputs:
         self._ensure_started()
+        assert self._output_q is not None
         item = await self._output_q.get()
         if isinstance(item, BaseException):
             raise item
         return item
 
     def get_output_blocking(self, engine_index: int, timeout: float | None = None):
-        """Blocking get of one engine's EngineCoreOutputs (sharded frontend).
-
-        Called from that engine's dedicated frontend handler thread. Assumes the
-        client was already started on the loop (ensure_started). Returns None on
-        timeout so the caller can re-check shutdown.
-        """
         try:
             item = self._engine_output_qs[engine_index].get(timeout=timeout)
         except queue.Empty:
@@ -446,64 +644,71 @@ class AsyncInprocClient:
     async def abort_requests_async(self, request_ids) -> None:
         if not request_ids:
             return
-        # Group abort ids by the engine that owns each request.
-        by_engine: dict[int, list[str]] = {}
-        with self._route_lock:
-            for rid in request_ids:
-                idx = self._req_engine.get(rid)
-                if idx is not None:
-                    by_engine.setdefault(idx, []).append(rid)
-        for idx, ids in by_engine.items():
-            self._engines[idx].input_q.put((_ABORT, ids))
+        self._pool.abort(self.client_index, request_ids)
+
+    def abort_requests_threadsafe(self, request_ids) -> None:
+        if request_ids:
+            self._pool.abort(self.client_index, request_ids)
 
     def dp_engines_running(self) -> bool:
         return False
 
-    # ------------------------------------------------------------------
-    # Admin async ops. Called at startup/shutdown or when quiescent; delegate
-    # to engine 0 (single-engine) or fan out to all engines.
-    # ------------------------------------------------------------------
-
-    def _first(self) -> EngineCore:
-        return self._engines[0].core
+    def _require_exclusive_admin(self, method: str) -> None:
+        if self._factory.expected_clients > 1:
+            raise NotImplementedError(
+                f"{method} is not supported by threaded FT frontends"
+            )
 
     async def reset_mm_cache_async(self) -> None:
-        for eng in self._engines:
-            eng.core.reset_mm_cache()
+        self._require_exclusive_admin("reset_mm_cache")
+        self._pool.run_all("reset_mm_cache")
+
+    async def reset_mm_cache_for_startup_async(self) -> None:
+        if self.client_index != 0:
+            raise RuntimeError("only frontend 0 may reset the shared startup cache")
+        with self._pool._route_lock:
+            if self._pool._req_engine:
+                raise RuntimeError("cannot reset the startup cache with active requests")
+        self._pool.run_all("reset_mm_cache")
 
     async def reset_prefix_cache_async(self) -> None:
-        for eng in self._engines:
-            eng.core.reset_prefix_cache()
+        self._require_exclusive_admin("reset_prefix_cache")
+        self._pool.run_all("reset_prefix_cache")
 
     async def reset_encoder_cache_async(self) -> None:
-        for eng in self._engines:
-            eng.core.reset_encoder_cache()
+        self._require_exclusive_admin("reset_encoder_cache")
+        self._pool.run_all("reset_encoder_cache")
 
     async def is_sleeping_async(self) -> bool:
-        return self._first().is_sleeping()
+        self._require_exclusive_admin("is_sleeping")
+        return self._pool.run_first("is_sleeping")
 
     async def sleep_async(self, level: int = 1) -> None:
-        for eng in self._engines:
-            eng.core.sleep(level)
+        self._require_exclusive_admin("sleep")
+        self._pool.run_all("sleep", level)
 
     async def wake_up_async(self, tags: list[str] | None = None) -> None:
-        for eng in self._engines:
-            eng.core.wake_up(tags)
+        self._require_exclusive_admin("wake_up")
+        self._pool.run_all("wake_up", tags)
 
     async def add_lora_async(self, lora_request) -> bool:
-        return all(eng.core.add_lora(lora_request) for eng in self._engines)
+        self._require_exclusive_admin("add_lora")
+        return all(self._pool.run_all("add_lora", lora_request))
 
     async def remove_lora_async(self, lora_id: int) -> bool:
-        return all(eng.core.remove_lora(lora_id) for eng in self._engines)
+        self._require_exclusive_admin("remove_lora")
+        return all(self._pool.run_all("remove_lora", lora_id))
 
     async def list_loras_async(self) -> set[int]:
+        self._require_exclusive_admin("list_loras")
         loras: set[int] = set()
-        for eng in self._engines:
-            loras |= eng.core.list_loras()
+        for result in self._pool.run_all("list_loras"):
+            loras |= result
         return loras
 
     async def pin_lora_async(self, lora_id: int) -> bool:
-        return all(eng.core.pin_lora(lora_id) for eng in self._engines)
+        self._require_exclusive_admin("pin_lora")
+        return all(self._pool.run_all("pin_lora", lora_id))
 
     async def collective_rpc_async(
         self,
@@ -512,30 +717,20 @@ class AsyncInprocClient:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ):
-        return self._first().collective_rpc(method, timeout, args, kwargs)
+        self._require_exclusive_admin("collective_rpc")
+        return self._pool.run_first("collective_rpc", method, timeout, args, kwargs)
 
     async def profile_async(
         self, is_start: bool = True, profile_prefix: str | None = None
     ) -> None:
-        for eng in self._engines:
-            eng.core.profile(is_start, profile_prefix)
+        self._require_exclusive_admin("profile")
+        self._pool.run_all("profile", is_start, profile_prefix)
 
-    async def shutdown(self, timeout: float | None = None) -> None:
+    def shutdown(self, timeout: float | None = None) -> None:
+        if self._closed:
+            return
         self._closed = True
-        for eng in self._engines:
-            try:
-                eng.input_q.put_nowait((None, None))
-            except Exception:
-                pass
-        deadline = timeout if timeout is not None else 5.0
-        for eng in self._engines:
-            if eng.thread is not None:
-                eng.thread.join(timeout=deadline)
-        for eng in self._engines:
-            try:
-                eng.core.shutdown()
-            except Exception:
-                logger.exception("EngineCore %d shutdown raised", eng.index)
+        self._factory.release(self, timeout)
 
     # ------------------------------------------------------------------
     # Unknown *_async admin methods -> clear error instead of AttributeError.

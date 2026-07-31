@@ -169,7 +169,15 @@ class ServeSubcommand(CLISubcommand):
         else:
             # Single API server (this process).
             args.api_server_count = None
-            uvloop.run(run_server(args))
+            ft_api_threads = int(os.getenv("VLLM_FT_API_THREADS", "1") or "1")
+            if ft_api_threads > 1:
+                from vllm.entrypoints.openai.ft_threaded_api_server import (
+                    run_ft_threaded_api_server,
+                )
+
+                run_ft_threaded_api_server(args)
+            else:
+                uvloop.run(run_server(args))
 
     def validate(self, args: argparse.Namespace) -> None:
         validate_parsed_serve_args(args)

@@ -63,6 +63,7 @@ class ShardedOutputProcessor:
             )
             for _ in range(num_shards)
         ]
+        self._shard_locks = [threading.Lock() for _ in range(num_shards)]
         # request_id -> shard/engine index (for abort routing + cleanup).
         self._req_shard: dict[str, int] = {}
         self._lock = threading.Lock()
@@ -80,8 +81,13 @@ class ShardedOutputProcessor:
         stay aligned. The caller must route the EngineCoreRequest to the SAME
         engine (``add_request_async(engine_index=...)``).
         """
-        idx = self._client.pick_engine()
-        self.shards[idx].add_request(request, prompt, parent_req, index, queue)
+        idx = self._client.get_request_engine(request.request_id)
+        if idx is None:
+            idx = self._client.pick_engine()
+        with self._shard_locks[idx]:
+            self.shards[idx].add_request(
+                request, prompt, parent_req, index, queue
+            )
         with self._lock:
             self._req_shard[request.request_id] = idx
         return idx
@@ -96,18 +102,31 @@ class ShardedOutputProcessor:
                     by_shard.setdefault(idx, []).append(rid)
         merged: list[str] = []
         for idx, ids in by_shard.items():
-            merged.extend(self.shards[idx].abort_requests(ids, internal))
+            with self._shard_locks[idx]:
+                merged.extend(self.shards[idx].abort_requests(ids, internal))
+        with self._lock:
+            for request_id in request_ids:
+                self._req_shard.pop(request_id, None)
         return merged
 
     def propagate_error(self, e: Exception) -> None:
-        for shard in self.shards:
-            shard.propagate_error(e)
+        for lock, shard in zip(self._shard_locks, self.shards):
+            with lock:
+                shard.propagate_error(e)
 
     def get_num_unfinished_requests(self) -> int:
-        return sum(s.get_num_unfinished_requests() for s in self.shards)
+        total = 0
+        for lock, shard in zip(self._shard_locks, self.shards):
+            with lock:
+                total += shard.get_num_unfinished_requests()
+        return total
 
     def has_unfinished_requests(self) -> bool:
-        return any(s.has_unfinished_requests() for s in self.shards)
+        for lock, shard in zip(self._shard_locks, self.shards):
+            with lock:
+                if shard.has_unfinished_requests():
+                    return True
+        return False
 
     def update_scheduler_stats(self, scheduler_stats) -> None:
         # Per-shard stats aggregation is out of scope for the research path;
@@ -151,9 +170,18 @@ class ShardedOutputProcessor:
                 iteration_stats = (
                     IterationStats() if (self._log_stats and num) else None
                 )
-                shard.process_outputs(eco.outputs, eco.timestamp, iteration_stats)
+                with self._shard_locks[i]:
+                    processed = shard.process_outputs(
+                        eco.outputs, eco.timestamp, iteration_stats
+                    )
+                if processed.reqs_to_abort:
+                    client.abort_requests_threadsafe(processed.reqs_to_abort)
                 # Reclaim shard-routing entries for finished requests.
-                finished = [o.request_id for o in eco.outputs if o.finished]
+                finished = set(eco.finished_requests or ())
+                finished.update(
+                    output.request_id for output in eco.outputs if output.finished
+                )
+                finished.update(processed.reqs_to_abort)
                 if finished:
                     with self._lock:
                         for rid in finished:

@@ -8,7 +8,9 @@ import multiprocessing.forkserver as forkserver
 import os
 import signal
 import socket
+import sys
 import tempfile
+import threading
 import warnings
 from argparse import Namespace
 from collections.abc import AsyncIterator
@@ -129,6 +131,7 @@ async def build_async_engine_client_from_engine_args(
 
     # Don't mutate the input client_config
     client_config = dict(client_config) if client_config else {}
+    shared_ft_pool = "_ft_pool_factory" in client_config
     client_count = client_config.pop("client_count", 1)
     client_index = client_config.pop("client_index", 0)
 
@@ -146,7 +149,12 @@ async def build_async_engine_client_from_engine_args(
 
         # Don't keep the dummy data in memory
         assert async_llm is not None
-        await async_llm.reset_mm_cache()
+        if shared_ft_pool:
+            await async_llm.renderer.clear_mm_cache_async()
+            if client_index == 0:
+                await async_llm.engine_core.reset_mm_cache_for_startup_async()
+        else:
+            await async_llm.reset_mm_cache()
 
         yield async_llm
     finally:
@@ -574,6 +582,7 @@ async def build_and_serve(
     listen_address: str,
     sock: socket.socket,
     args: Namespace,
+    startup_barrier: threading.Barrier | None = None,
     **uvicorn_kwargs,
 ) -> asyncio.Task:
     """Build FastAPI app, initialize state, and start serving.
@@ -613,6 +622,7 @@ async def build_and_serve(
         ssl_ciphers=args.ssl_ciphers,
         h11_max_incomplete_event_size=args.h11_max_incomplete_event_size,
         h11_max_header_count=args.h11_max_header_count,
+        startup_barrier=startup_barrier,
         **uvicorn_kwargs,
     )
 
@@ -715,4 +725,15 @@ if __name__ == "__main__":
     args = parser.parse_args()
     validate_parsed_serve_args(args)
 
-    uvloop.run(run_server(args))
+    ft_api_threads = int(os.getenv("VLLM_FT_API_THREADS", "1") or "1")
+    if ft_api_threads > 1:
+        sys.modules.setdefault(
+            "vllm.entrypoints.openai.api_server", sys.modules[__name__]
+        )
+        from vllm.entrypoints.openai.ft_threaded_api_server import (
+            run_ft_threaded_api_server,
+        )
+
+        run_ft_threaded_api_server(args)
+    else:
+        uvloop.run(run_server(args))

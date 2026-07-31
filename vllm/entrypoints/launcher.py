@@ -4,6 +4,7 @@
 import asyncio
 import signal
 import socket
+import threading
 from functools import partial
 from typing import Any
 
@@ -27,6 +28,9 @@ async def serve_http(
     app: FastAPI,
     sock: socket.socket | None,
     enable_ssl_refresh: bool = False,
+    install_signal_handlers: bool = True,
+    external_shutdown_event: threading.Event | None = None,
+    startup_barrier: threading.Barrier | None = None,
     **uvicorn_kwargs: Any,
 ):
     """
@@ -100,11 +104,16 @@ async def serve_http(
     async def dummy_shutdown() -> None:
         pass
 
-    loop.add_signal_handler(signal.SIGINT, signal_handler)
-    loop.add_signal_handler(signal.SIGTERM, signal_handler)
+    if install_signal_handlers:
+        loop.add_signal_handler(signal.SIGINT, signal_handler)
+        loop.add_signal_handler(signal.SIGTERM, signal_handler)
 
     async def handle_shutdown() -> None:
-        await shutdown_event.wait()
+        if external_shutdown_event is None:
+            await shutdown_event.wait()
+        else:
+            while not external_shutdown_event.is_set():
+                await asyncio.sleep(0.1)
 
         engine_client = app.state.engine_client
         timeout = engine_client.vllm_config.shutdown_timeout
@@ -121,7 +130,22 @@ async def serve_http(
 
     shutdown_task = loop.create_task(handle_shutdown())
 
+    async def wait_until_started() -> None:
+        while not server.started:
+            if server_task.done():
+                await server_task
+                raise RuntimeError("HTTP server exited before startup completed")
+            await asyncio.sleep(0.01)
+        if startup_barrier is not None:
+            try:
+                startup_barrier.wait(timeout=900)
+            except threading.BrokenBarrierError as exc:
+                raise RuntimeError(
+                    "threaded frontend readiness barrier failed"
+                ) from exc
+
     try:
+        await wait_until_started()
         await server_task
         return dummy_shutdown()
     except asyncio.CancelledError:
