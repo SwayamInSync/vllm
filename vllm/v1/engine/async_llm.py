@@ -299,6 +299,9 @@ class AsyncLLM(EngineClient):
         """Shutdown, cleaning up the background proc and IPC."""
         shutdown_prometheus()
 
+        if getattr(self, "_ft_sharded", False):
+            self.output_processor.shutdown()
+
         if renderer := getattr(self, "renderer", None):
             renderer.shutdown()
 
