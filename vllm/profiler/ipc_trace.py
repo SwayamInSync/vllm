@@ -90,6 +90,17 @@ def _process_sort_index(name: str) -> int:
     return 400
 
 
+def _capture_clock_sync() -> dict[str, int]:
+    monotonic_before_ns = time.monotonic_ns()
+    realtime_ns = time.time_ns()
+    monotonic_after_ns = time.monotonic_ns()
+    return {
+        "monotonic_ns": (monotonic_before_ns + monotonic_after_ns) // 2,
+        "realtime_ns": realtime_ns,
+        "uncertainty_ns": monotonic_after_ns - monotonic_before_ns,
+    }
+
+
 class _Span:
     __slots__ = (
         "_args",
@@ -186,6 +197,7 @@ class _Tracer:
         self._flush_index = 0
         self._closed = False
         self._last_enabled = self.enabled()
+        self._clock_sync = _capture_clock_sync() if self._last_enabled else None
         self._disabled_at_ns: int | None = None
         self._watcher_stop = threading.Event()
         self._watcher = threading.Thread(
@@ -213,6 +225,7 @@ class _Tracer:
             raise RuntimeError("IPC tracer is closed")
         with self._condition:
             if enabled:
+                self._clock_sync = _capture_clock_sync()
                 self._disabled_at_ns = None
                 self._activate_waiting_spans_locked(time.monotonic_ns())
             elif self._control[0] == 1:
@@ -285,9 +298,10 @@ class _Tracer:
 
     def _watch_control(self) -> None:
         while not self._watcher_stop.wait(_POLL_INTERVAL_S):
-            enabled = self.enabled()
             with self._condition:
+                enabled = self.enabled()
                 if enabled and not self._last_enabled:
+                    self._clock_sync = _capture_clock_sync()
                     self._disabled_at_ns = None
                     self._activate_waiting_spans_locked(time.monotonic_ns())
                     self._write_state_file("active")
@@ -317,6 +331,7 @@ class _Tracer:
                 self._events_pending = False
                 self._flush_index += 1
                 flush_index = self._flush_index
+                clock_sync = self._clock_sync
 
             events.sort(key=lambda event: (event["ts"], event["tid"]))
             metadata_ts = events[0]["ts"]
@@ -372,6 +387,7 @@ class _Tracer:
                 "displayTimeUnit": "ns",
                 "otherData": {
                     "clock": "CLOCK_MONOTONIC",
+                    "clock_sync": clock_sync,
                     "process_name": self.process_name,
                     "pid": self.pid,
                 },
