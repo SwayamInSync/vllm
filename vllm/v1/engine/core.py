@@ -31,6 +31,7 @@ from vllm.logger import init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.profiler.ipc_trace import trace_span
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
@@ -436,23 +437,29 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
-        scheduler_output = self.scheduler.schedule()
-        future = self.model_executor.execute_model(scheduler_output, non_block=True)
-        grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+        with trace_span("Core schedule batch", "core_schedule"):
+            scheduler_output = self.scheduler.schedule()
+        with trace_span("Core submit execute_model", "core_schedule"):
+            future = self.model_executor.execute_model(scheduler_output, non_block=True)
+        with trace_span("Core prepare grammar mask", "core_schedule"):
+            grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
             self.log_error_detail(scheduler_output),
             self.log_iteration_details(scheduler_output),
         ):
-            model_output = future.result()
+            with trace_span("Core await execute_model", "core_schedule"):
+                model_output = future.result()
             if model_output is None:
-                model_output = self.model_executor.sample_tokens(grammar_output)
+                with trace_span("Core sample tokens", "core_schedule"):
+                    model_output = self.model_executor.sample_tokens(grammar_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
+        with trace_span("Core update scheduler output", "core_schedule"):
+            engine_core_outputs = self.scheduler.update_from_output(
+                scheduler_output, model_output
+            )
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
@@ -494,11 +501,13 @@ class EngineCore:
         model_executed = False
         deferred_scheduler_output = None
         if self.scheduler.has_requests():
-            scheduler_output = self.scheduler.schedule()
+            with trace_span("Core schedule batch", "core_schedule"):
+                scheduler_output = self.scheduler.schedule()
             with self.log_error_detail(scheduler_output):
-                exec_future = self.model_executor.execute_model(
-                    scheduler_output, non_block=True
-                )
+                with trace_span("Core submit execute_model", "core_schedule"):
+                    exec_future = self.model_executor.execute_model(
+                        scheduler_output, non_block=True
+                    )
             if self.is_ec_consumer:
                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
 
@@ -509,12 +518,14 @@ class EngineCore:
                 if not scheduler_output.pending_structured_output_tokens:
                     # We aren't waiting for any tokens, get any grammar output
                     # and sample immediately.
-                    grammar_output = self.scheduler.get_grammar_bitmask(
-                        scheduler_output
-                    )
-                    future = self.model_executor.sample_tokens(
-                        grammar_output, non_block=True
-                    )
+                    with trace_span("Core prepare grammar mask", "core_schedule"):
+                        grammar_output = self.scheduler.get_grammar_bitmask(
+                            scheduler_output
+                        )
+                    with trace_span("Core submit sample_tokens", "core_schedule"):
+                        future = self.model_executor.sample_tokens(
+                            grammar_output, non_block=True
+                        )
                 else:
                     # We need to defer sampling until we have processed the model output
                     # from the prior step.
@@ -544,7 +555,8 @@ class EngineCore:
             self.log_error_detail(scheduler_output),
             self.log_iteration_details(scheduler_output),
         ):
-            model_output = future.result()
+            with trace_span("Core await batch result", "core_schedule"):
+                model_output = future.result()
             if model_output is None:
                 # None from sample_tokens() implies that the original execute_model()
                 # call failed - raise that exception.
@@ -554,9 +566,10 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
+        with trace_span("Core update scheduler output", "core_schedule"):
+            engine_core_outputs = self.scheduler.update_from_output(
+                scheduler_output, model_output
+            )
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
@@ -576,10 +589,14 @@ class EngineCore:
                 )
             # We now have the tokens needed to compute the bitmask for the
             # deferred request. Get the bitmask and call sample tokens.
-            grammar_output = self.scheduler.get_grammar_bitmask(
-                deferred_scheduler_output
-            )
-            future = self.model_executor.sample_tokens(grammar_output, non_block=True)
+            with trace_span("Core prepare grammar mask", "core_schedule"):
+                grammar_output = self.scheduler.get_grammar_bitmask(
+                    deferred_scheduler_output
+                )
+            with trace_span("Core submit sample_tokens", "core_schedule"):
+                future = self.model_executor.sample_tokens(
+                    grammar_output, non_block=True
+                )
             batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
         return engine_core_outputs, model_executed
@@ -1216,7 +1233,8 @@ class EngineCoreProc(EngineCore):
                     waited = True
             block = self.process_input_queue_block
             try:
-                req = self.input_queue.get(block=block)
+                with trace_span("Core await decoded request", "ipc_wait"):
+                    req = self.input_queue.get(block=block)
                 self._handle_client_request(*req)
             except queue.Empty:
                 break
@@ -1235,10 +1253,12 @@ class EngineCoreProc(EngineCore):
         """Called only when there are unfinished local requests."""
 
         # Step the engine core.
-        outputs, model_executed = self.step_fn()
+        with trace_span("Core iteration", "core_schedule"):
+            outputs, model_executed = self.step_fn()
         # Put EngineCoreOutputs into the output queue.
-        for output in outputs.items() if outputs else ():
-            self.output_queue.put_nowait(output)
+        with trace_span("Core enqueue iteration outputs", "core_api_ipc"):
+            for output in outputs.items() if outputs else ():
+                self.output_queue.put_nowait(output)
         # Post-step hook.
         self.post_step(model_executed)
 
@@ -1460,9 +1480,24 @@ class EngineCoreProc(EngineCore):
             ready_event.set()
             del ready_event
             while True:
-                for input_socket, _ in poller.poll():
+                with trace_span("Core wait for request (ZMQ)", "ipc_wait"):
+                    polled = poller.poll()
+                for input_socket, _ in polled:
                     # (RequestType, RequestData)
-                    type_frame, *data_frames = input_socket.recv_multipart(copy=False)
+                    with trace_span(
+                        "Core receive request (ZMQ)", "api_core_ipc"
+                    ) as span:
+                        type_frame, *data_frames = input_socket.recv_multipart(
+                            copy=False
+                        )
+                        if span:
+                            span.finish_timing()
+                            span.add_arg("frame_count", len(data_frames) + 1)
+                            span.add_arg(
+                                "payload_bytes",
+                                len(type_frame)
+                                + sum(len(frame) for frame in data_frames),
+                            )
                     # NOTE(yongji): ignore READY message sent by DP coordinator
                     # that is used to notify newly started engines
                     if type_frame.buffer == b"READY":
@@ -1473,14 +1508,23 @@ class EngineCoreProc(EngineCore):
                     # Deserialize the request data.
                     request: Any
                     if request_type == EngineCoreRequestType.ADD:
-                        req: EngineCoreRequest = add_request_decoder.decode(data_frames)
-                        try:
-                            request = self.preprocess_add_request(req)
-                        except Exception:
-                            self._handle_request_preproc_error(req)
-                            continue
+                        with trace_span(
+                            "Core decode request (msgpack)", "api_core_ipc"
+                        ):
+                            req: EngineCoreRequest = add_request_decoder.decode(
+                                data_frames
+                            )
+                        with trace_span("Core preprocess request", "core_schedule"):
+                            try:
+                                request = self.preprocess_add_request(req)
+                            except Exception:
+                                self._handle_request_preproc_error(req)
+                                continue
                     else:
-                        request = generic_decoder.decode(data_frames)
+                        with trace_span(
+                            "Core decode request (msgpack)", "api_core_ipc"
+                        ):
+                            request = generic_decoder.decode(data_frames)
 
                         if request_type == EngineCoreRequestType.ABORT:
                             # Aborts are added to *both* queues, allows us to eagerly
@@ -1490,7 +1534,13 @@ class EngineCoreProc(EngineCore):
                             self.aborts_queue.put_nowait(request)
 
                     # Push to input queue for core busy loop.
-                    self.input_queue.put_nowait((request_type, request))
+                    with trace_span(
+                        "Core enqueue decoded request", "api_core_ipc"
+                    ) as span:
+                        self.input_queue.put_nowait((request_type, request))
+                        if span:
+                            span.finish_timing()
+                            span.add_arg("request_type", request_type.name)
 
     def process_output_sockets(
         self, output_paths: list[str], coord_output_path: str | None, engine_index: int
@@ -1527,7 +1577,8 @@ class EngineCoreProc(EngineCore):
             max_reuse_bufs = len(sockets) + 1
 
             while True:
-                output = self.output_queue.get()
+                with trace_span("Core await output queue", "ipc_wait"):
+                    output = self.output_queue.get()
                 if output == EngineCoreProc.ENGINE_CORE_DEAD:
                     for socket in sockets:
                         socket.send(output)
@@ -1540,7 +1591,10 @@ class EngineCoreProc(EngineCore):
                     # Don't reuse buffer for coordinator message
                     # which will be very small.
                     assert coord_socket is not None
-                    coord_socket.send_multipart(encoder.encode(outputs))
+                    with trace_span("Core encode outputs (msgpack)", "core_api_ipc"):
+                        buffers = encoder.encode(outputs)
+                    with trace_span("Core enqueue outputs (ZMQ)", "core_api_ipc"):
+                        coord_socket.send_multipart(buffers)
                     continue
 
                 # Reclaim buffers that zmq is finished with.
@@ -1548,10 +1602,28 @@ class EngineCoreProc(EngineCore):
                     reuse_buffers.append(pending.pop()[2])
 
                 buffer = reuse_buffers.pop() if reuse_buffers else bytearray()
-                buffers = encoder.encode_into(outputs, buffer)
-                tracker = sockets[client_index].send_multipart(
-                    buffers, copy=False, track=True
-                )
+                with trace_span(
+                    "Core encode outputs (msgpack)", "core_api_ipc"
+                ) as span:
+                    buffers = encoder.encode_into(outputs, buffer)
+                    if span:
+                        span.finish_timing()
+                        span.add_arg("output_count", len(outputs.outputs))
+                        span.add_arg(
+                            "payload_bytes",
+                            sum(len(frame) for frame in buffers),
+                        )
+                with trace_span("Core enqueue outputs (ZMQ)", "core_api_ipc") as span:
+                    tracker = sockets[client_index].send_multipart(
+                        buffers, copy=False, track=True
+                    )
+                    if span:
+                        span.finish_timing()
+                        span.add_arg("frame_count", len(buffers))
+                        span.add_arg(
+                            "payload_bytes",
+                            sum(len(frame) for frame in buffers),
+                        )
                 if not tracker.done:
                     ref = outputs if len(buffers) > 1 else None
                     pending.appendleft((tracker, ref, buffer))

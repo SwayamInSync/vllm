@@ -30,6 +30,7 @@ import vllm.envs as envs
 from vllm.distributed.utils import StatelessProcessGroup, sched_yield
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.profiler.ipc_trace import trace_span
 from vllm.utils.network_utils import (
     get_ip,
     get_open_port,
@@ -719,9 +720,23 @@ class MessageQueue:
 
     def enqueue(self, obj, timeout: float | None = None):
         """Write to message queue with optional timeout (in seconds)"""
+        with trace_span("SHM enqueue", "shm_ipc") as span:
+            all_buffers, overflow = self._enqueue(obj, timeout)
+            if span:
+                span.finish_timing()
+                span.add_arg(
+                    "payload_bytes",
+                    sum(len(buffer) for buffer in all_buffers),
+                )
+                span.add_arg("buffer_count", len(all_buffers))
+                if overflow is not None:
+                    span.add_arg("overflow", overflow)
+
+    def _enqueue(self, obj, timeout: float | None):
         assert self._is_writer, "Only writers can enqueue"
         all_buffers: list[SizedBuffer] = [b""]
         total_bytes = 6  # 2 bytes for oob buffer count, 4 for main buffer size
+        overflow = None
 
         def oob_callback(buf: PickleBuffer) -> bool:
             raw_buf = buf.raw()
@@ -733,34 +748,47 @@ class MessageQueue:
             total_bytes += len(raw_buf) + 4
             return False
 
-        all_buffers[0] = pickle.dumps(
-            obj, protocol=pickle.HIGHEST_PROTOCOL, buffer_callback=oob_callback
-        )
+        with trace_span("SHM serialize (pickle)", "shm_ipc"):
+            all_buffers[0] = pickle.dumps(
+                obj,
+                protocol=pickle.HIGHEST_PROTOCOL,
+                buffer_callback=oob_callback,
+            )
         if self.n_local_reader > 0:
             if total_bytes + len(all_buffers[0]) >= self.buffer.max_chunk_bytes:
-                with self.acquire_write(timeout) as buf:
-                    buf[0] = 1  # overflow
-                self.local_socket.send_multipart(all_buffers, copy=False)
+                overflow = True
+                with trace_span("SHM ring write", "shm_ipc"):
+                    with self.acquire_write(timeout) as buf:
+                        buf[0] = 1  # overflow
+                with trace_span("SHM overflow send (ZMQ)", "shm_ipc"):
+                    self.local_socket.send_multipart(all_buffers, copy=False)
             else:
                 # Byte 0: 0
                 # Bytes 1-2: Count of buffers
                 # Then each buffer follows, preceded by 4 bytes containing its length:
                 # [4 byte int L][L bytes of buffer content] ...
-                with self.acquire_write(timeout) as buf:
-                    buf[0] = 0  # not overflow
-                    offset = 3
-                    buf[1:offset] = to_bytes_big(len(all_buffers), 2)  # oob buf count
-                    for buffer in all_buffers:
-                        buf_len = len(buffer)
-                        # prepend each buffer with 4 bytes containing its size.
-                        buf_offset = offset + 4
-                        buf[offset:buf_offset] = to_bytes_big(buf_len, 4)
-                        buf[buf_offset : (offset := buf_offset + buf_len)] = buffer
+                overflow = False
+                with trace_span("SHM ring write", "shm_ipc"):
+                    with self.acquire_write(timeout) as buf:
+                        buf[0] = 0  # not overflow
+                        offset = 3
+                        buf[1:offset] = to_bytes_big(
+                            len(all_buffers), 2
+                        )  # oob buf count
+                        for buffer in all_buffers:
+                            buf_len = len(buffer)
+                            # prepend each buffer with 4 bytes containing its size.
+                            buf_offset = offset + 4
+                            buf[offset:buf_offset] = to_bytes_big(buf_len, 4)
+                            buf[buf_offset : (offset := buf_offset + buf_len)] = buffer
 
-            self._spin_condition.notify()
+            with trace_span("SHM notify readers", "shm_ipc"):
+                self._spin_condition.notify()
 
         if self.n_remote_reader > 0:
-            self.remote_socket.send_multipart(all_buffers, copy=False)
+            with trace_span("SHM remote send (ZMQ)", "shm_ipc"):
+                self.remote_socket.send_multipart(all_buffers, copy=False)
+        return all_buffers, overflow
 
     def dequeue(
         self,
@@ -768,6 +796,21 @@ class MessageQueue:
         indefinite: bool = False,
     ):
         """Read from message queue with optional timeout (in seconds)"""
+        with trace_span("SHM dequeue", "shm_ipc") as span:
+            obj = self._dequeue(timeout, indefinite)
+            if span:
+                span.finish_timing()
+                span.add_arg(
+                    "transport",
+                    "local" if self._is_local_reader else "remote",
+                )
+            return obj
+
+    def _dequeue(
+        self,
+        timeout: float | None = None,
+        indefinite: bool = False,
+    ):
         if self._is_local_reader:
             with self.acquire_read(timeout, indefinite) as buf:
                 overflow = buf[0] == 1
@@ -780,7 +823,8 @@ class MessageQueue:
                         buf_len = from_bytes_big(buf[offset:buf_offset])
                         offset = buf_offset + buf_len
                         all_buffers.append(buf[buf_offset:offset])
-                    obj = pickle.loads(all_buffers[0], buffers=all_buffers[1:])
+                    with trace_span("SHM deserialize (pickle)", "shm_ipc"):
+                        obj = pickle.loads(all_buffers[0], buffers=all_buffers[1:])
             if overflow:
                 obj = MessageQueue.recv(self.local_socket, timeout)
         elif self._is_remote_reader:
@@ -792,10 +836,12 @@ class MessageQueue:
     @staticmethod
     def recv(socket: zmq.Socket, timeout: float | None) -> Any:
         timeout_ms = None if timeout is None else int(timeout * 1000)
-        if not socket.poll(timeout=timeout_ms):
-            raise TimeoutError
-        recv, *recv_oob = socket.recv_multipart(copy=False)
-        return pickle.loads(recv, buffers=recv_oob)
+        with trace_span("SHM receive fallback (ZMQ)", "shm_ipc"):
+            if not socket.poll(timeout=timeout_ms):
+                raise TimeoutError
+            recv, *recv_oob = socket.recv_multipart(copy=False)
+        with trace_span("SHM deserialize (pickle)", "shm_ipc"):
+            return pickle.loads(recv, buffers=recv_oob)
 
     def broadcast_object(self, obj=None):
         if self._is_writer:

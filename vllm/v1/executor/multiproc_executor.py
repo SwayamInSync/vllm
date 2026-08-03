@@ -43,6 +43,7 @@ from vllm.distributed.parallel_state import (
 from vllm.envs import enable_envs_cache
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.profiler.ipc_trace import trace_span
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.utils import numa_utils
 from vllm.utils.network_utils import (
@@ -368,9 +369,16 @@ class MultiprocExecutor(Executor):
 
         if isinstance(method, str):
             send_method = method
+            rpc_name = method
         else:
             send_method = cloudpickle.dumps(method, protocol=pickle.HIGHEST_PROTOCOL)
-        self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
+            rpc_name = "cloudpickled callable"
+        with trace_span("Core enqueue Worker RPC", "core_worker_ipc") as span:
+            self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
+            if span:
+                span.finish_timing()
+                span.add_arg("method", rpc_name)
+                span.add_arg("output_rank", output_rank)
 
         response_mqs: Sequence[MessageQueue] = self.response_mqs
         if output_rank is not None:
@@ -383,7 +391,11 @@ class MultiprocExecutor(Executor):
                     None if deadline is None else (deadline - time.monotonic())
                 )
                 try:
-                    status, result = mq.dequeue(timeout=dequeue_timeout)
+                    with trace_span("Core await Worker RPC", "core_worker_ipc") as span:
+                        status, result = mq.dequeue(timeout=dequeue_timeout)
+                        if span:
+                            span.finish_timing()
+                            span.add_arg("method", rpc_name)
                 except TimeoutError as e:
                     raise TimeoutError(f"RPC call to {method} timed out.") from e
                 if status != WorkerProc.ResponseStatus.SUCCESS:
@@ -911,7 +923,18 @@ class WorkerProc:
         else:
             result = (WorkerProc.ResponseStatus.SUCCESS, output)
         if (response_mq := self.worker_response_mq) is not None:
-            response_mq.enqueue(result)
+            with trace_span("Worker enqueue RPC response", "core_worker_ipc") as span:
+                response_mq.enqueue(result)
+                if span:
+                    span.finish_timing()
+                    span.add_arg(
+                        "status",
+                        (
+                            "failure"
+                            if result[0] == WorkerProc.ResponseStatus.FAILURE
+                            else "success"
+                        ),
+                    )
 
     def handle_output(self, output: Any):
         """Handles output from the worker. If async scheduling is enabled,
@@ -945,16 +968,23 @@ class WorkerProc:
         """Main busy loop for Multiprocessing Workers"""
         assert self.rpc_broadcast_mq is not None
         while True:
-            method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
-                indefinite=True
-            )
+            with trace_span("Worker await Core RPC", "ipc_wait"):
+                method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
+                    indefinite=True
+                )
+            rpc_name = method if isinstance(method, str) else "cloudpickled callable"
             try:
                 if isinstance(method, str):
                     func = getattr(self.worker, method)
                 elif isinstance(method, bytes):
                     func = partial(cloudpickle.loads(method), self.worker)
 
-                output = func(*args, **kwargs)
+                with trace_span("Worker execute RPC", "worker") as span:
+                    output = func(*args, **kwargs)
+                    if span:
+                        span.finish_timing()
+                        span.add_arg("method", rpc_name)
+                        span.add_arg("rank", self.rank)
             except Exception as e:
                 # Notes have been introduced in python 3.11
                 if hasattr(e, "add_note"):
