@@ -24,6 +24,7 @@ from vllm.config import VllmConfig
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.profiler.ipc_trace import trace_span
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
 from vllm.utils.async_utils import in_loop
@@ -974,9 +975,19 @@ class AsyncMPClient(MPClient):
         async def process_outputs_socket():
             try:
                 while True:
-                    frames = await output_socket.recv_multipart(copy=False)
+                    with trace_span("API await Core outputs (ZMQ)", "ipc_wait") as span:
+                        frames = await output_socket.recv_multipart(copy=False)
+                        if span:
+                            span.finish_timing()
+                            span.add_arg("frame_count", len(frames))
+                            span.add_arg(
+                                "payload_bytes", sum(len(frame) for frame in frames)
+                            )
                     resources.validate_alive(frames)
-                    outputs: EngineCoreOutputs = decoder.decode(frames)
+                    with trace_span(
+                        "API decode Core outputs (msgpack)", "core_api_ipc"
+                    ):
+                        outputs: EngineCoreOutputs = decoder.decode(frames)
                     if outputs.utility_output:
                         if (
                             outputs.utility_output.call_id == EEP_NOTIFICATION_CALL_ID
@@ -1009,7 +1020,8 @@ class AsyncMPClient(MPClient):
                         await output_handler(_self, outputs)
 
                     if outputs.outputs or outputs.scheduler_stats:
-                        outputs_queue.put_nowait(outputs)
+                        with trace_span("API enqueue decoded outputs", "core_api_ipc"):
+                            outputs_queue.put_nowait(outputs)
             except Exception as e:
                 outputs_queue.put_nowait(e)
             except asyncio.CancelledError:
@@ -1025,7 +1037,8 @@ class AsyncMPClient(MPClient):
         # it is forwarded to the outputs_queue so we can raise it
         # from this (run_output_handler) task to shut down the server.
         assert self.outputs_queue is not None
-        outputs = await self.outputs_queue.get()
+        with trace_span("Frontend await decoded outputs", "ipc_wait"):
+            outputs = await self.outputs_queue.get()
         if isinstance(outputs, Exception):
             raise self._format_exception(outputs) from None
         return outputs
@@ -1039,7 +1052,15 @@ class AsyncMPClient(MPClient):
         if engine is None:
             engine = self.core_engine
 
-        message = (request_type.value, *self.encoder.encode(request))
+        with trace_span("API encode request (msgpack)", "api_core_ipc") as span:
+            encoded = self.encoder.encode(request)
+            if span:
+                span.finish_timing()
+                span.add_arg("request_type", request_type.name)
+                span.add_arg("payload_bytes", sum(len(frame) for frame in encoded))
+                if request_id := getattr(request, "request_id", None):
+                    span.add_arg("request_id", request_id)
+        message = (request_type.value, *encoded)
         return self._send_input_message(message, engine, request)
 
     def _send_input_message(
@@ -1053,12 +1074,22 @@ class AsyncMPClient(MPClient):
         self.free_pending_messages()
 
         msg = (engine,) + message
-        if not objects or len(msg) <= 3:
-            # No auxiliary buffers => no tensor backing buffers in request.
-            return self.input_socket.send_multipart(msg, copy=False)
+        with trace_span("API enqueue request (ZMQ)", "api_core_ipc") as span:
+            if not objects or len(msg) <= 3:
+                # No auxiliary buffers => no tensor backing buffers in request.
+                result = self.input_socket.send_multipart(msg, copy=False)
+                if span:
+                    span.finish_timing()
+                    span.add_arg("frame_count", len(msg))
+                    span.add_arg("payload_bytes", sum(len(frame) for frame in msg))
+                return result
 
-        future: asyncio.Future[zmq.MessageTracker]
-        future = self.input_socket.send_multipart(msg, copy=False, track=True)
+            future: asyncio.Future[zmq.MessageTracker]
+            future = self.input_socket.send_multipart(msg, copy=False, track=True)
+            if span:
+                span.finish_timing()
+                span.add_arg("frame_count", len(msg))
+                span.add_arg("payload_bytes", sum(len(frame) for frame in msg))
 
         def add_pending(f: asyncio.Future[zmq.MessageTracker]):
             with contextlib.suppress(BaseException):
@@ -1076,11 +1107,15 @@ class AsyncMPClient(MPClient):
         call_id = uuid.uuid1().int >> 64
         future = asyncio.get_running_loop().create_future()
         self.utility_results[call_id] = future
-        message = (
-            EngineCoreRequestType.UTILITY.value,
-            *self.encoder.encode((self.client_index, call_id, method, args)),
-        )
-        await self._send_input_message(message, engine, args)
+        with trace_span("API encode utility (msgpack)", "api_core_ipc") as span:
+            encoded = self.encoder.encode((self.client_index, call_id, method, args))
+            if span:
+                span.finish_timing()
+                span.add_arg("method", method)
+                span.add_arg("payload_bytes", sum(len(frame) for frame in encoded))
+        message = (EngineCoreRequestType.UTILITY.value, *encoded)
+        with trace_span("API await request send (ZMQ)", "ipc_wait"):
+            await self._send_input_message(message, engine, args)
         self._ensure_output_queue_task()
         return await future
 
@@ -1089,12 +1124,14 @@ class AsyncMPClient(MPClient):
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         request.client_index = self.client_index
-        await self._send_input(EngineCoreRequestType.ADD, request)
+        with trace_span("API await request send (ZMQ)", "ipc_wait"):
+            await self._send_input(EngineCoreRequestType.ADD, request)
         self._ensure_output_queue_task()
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
-            await self._send_input(EngineCoreRequestType.ABORT, request_ids)
+            with trace_span("API await request send (ZMQ)", "ipc_wait"):
+                await self._send_input(EngineCoreRequestType.ABORT, request_ids)
 
     async def pause_scheduler_async(
         self, mode: PauseMode = "abort", clear_cache: bool = True

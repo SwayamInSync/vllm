@@ -21,6 +21,7 @@ from vllm.outputs import (
     PoolingRequestOutput,
     RequestOutput,
 )
+from vllm.profiler.ipc_trace import trace_span
 from vllm.sampling_params import RequestOutputKind
 from vllm.tokenizers import TokenizerLike
 from vllm.tracing import (
@@ -680,16 +681,24 @@ class OutputProcessor:
         (``_process_outputs_threaded``). Otherwise the original serial path
         (``_process_outputs_serial``) is used. Both produce identical outputs.
         """
-        if (
-            self._ft_pool is not None
-            and len(engine_core_outputs) >= self._ft_min_batch
-        ):
-            return self._process_outputs_threaded(
-                engine_core_outputs, engine_core_timestamp, iteration_stats
-            )
-        return self._process_outputs_serial(
-            engine_core_outputs, engine_core_timestamp, iteration_stats
-        )
+        with trace_span("Frontend process outputs", "frontend") as span:
+            if (
+                self._ft_pool is not None
+                and len(engine_core_outputs) >= self._ft_min_batch
+            ):
+                result = self._process_outputs_threaded(
+                    engine_core_outputs,
+                    engine_core_timestamp,
+                    iteration_stats,
+                )
+            else:
+                result = self._process_outputs_serial(
+                    engine_core_outputs, engine_core_timestamp, iteration_stats
+                )
+            if span:
+                span.finish_timing()
+                span.add_arg("output_count", len(engine_core_outputs))
+            return result
 
     # ------------------------------------------------------------------
     # Free-threaded batch output processing
