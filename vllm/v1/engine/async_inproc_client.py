@@ -304,7 +304,7 @@ class _InprocEnginePool:
                         preprocess_span.finish_timing()
                         preprocess_span.add_arg("request_id", req.request_id)
                 with trace_span(
-                    "FT add request to Core (reference)", "ft_handoff"
+                    "Core admit request to scheduler", "core_schedule"
                 ) as span:
                     eng.core.add_request(req, wave)
                     if span:
@@ -405,6 +405,7 @@ class _InprocEnginePool:
                         eng.input_q.put((_ADD, request))
                         if enqueue_span:
                             enqueue_span.finish_timing()
+                            enqueue_span.add_arg("request_id", request_id)
                             enqueue_span.add_arg("engine_index", eng.index)
                     if route_span:
                         route_span.finish_timing()
@@ -431,6 +432,7 @@ class _InprocEnginePool:
             eng.input_q.put((_ADD, request))
             if enqueue_span:
                 enqueue_span.finish_timing()
+                enqueue_span.add_arg("request_id", request_id)
                 enqueue_span.add_arg("engine_index", eng.index)
 
     def pick_engine(self) -> int:
