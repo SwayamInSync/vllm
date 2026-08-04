@@ -1074,6 +1074,7 @@ class AsyncMPClient(MPClient):
         self.free_pending_messages()
 
         msg = (engine,) + message
+        request_id = getattr(objects, "request_id", None)
         with trace_span("API enqueue request (ZMQ)", "api_core_ipc") as span:
             if not objects or len(msg) <= 3:
                 # No auxiliary buffers => no tensor backing buffers in request.
@@ -1082,6 +1083,8 @@ class AsyncMPClient(MPClient):
                     span.finish_timing()
                     span.add_arg("frame_count", len(msg))
                     span.add_arg("payload_bytes", sum(len(frame) for frame in msg))
+                    if request_id:
+                        span.add_arg("request_id", request_id)
                 return result
 
             future: asyncio.Future[zmq.MessageTracker]
@@ -1090,6 +1093,8 @@ class AsyncMPClient(MPClient):
                 span.finish_timing()
                 span.add_arg("frame_count", len(msg))
                 span.add_arg("payload_bytes", sum(len(frame) for frame in msg))
+                if request_id:
+                    span.add_arg("request_id", request_id)
 
         def add_pending(f: asyncio.Future[zmq.MessageTracker]):
             with contextlib.suppress(BaseException):
