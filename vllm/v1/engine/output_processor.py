@@ -698,6 +698,25 @@ class OutputProcessor:
             if span:
                 span.finish_timing()
                 span.add_arg("output_count", len(engine_core_outputs))
+                span.add_arg(
+                    "request_ids",
+                    [output.request_id for output in engine_core_outputs],
+                )
+                span.add_arg(
+                    "finished_request_ids",
+                    [
+                        output.request_id
+                        for output in engine_core_outputs
+                        if output.finished
+                    ],
+                )
+                span.add_arg(
+                    "output_token_counts",
+                    [
+                        len(output.new_token_ids)
+                        for output in engine_core_outputs
+                    ],
+                )
             return result
 
     # ------------------------------------------------------------------
