@@ -1322,7 +1322,13 @@ class EngineCoreProc(EngineCore):
             req, request_wave = request
             if self._reject_add_in_shutdown(req):
                 return
-            self.add_request(req, request_wave)
+            with trace_span(
+                "Core admit request to scheduler", "core_schedule"
+            ) as span:
+                self.add_request(req, request_wave)
+                if span:
+                    span.finish_timing()
+                    span.add_arg("request_id", req.request_id)
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:
