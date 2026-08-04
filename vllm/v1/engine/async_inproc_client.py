@@ -54,6 +54,7 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
+from vllm.profiler.ipc_trace import trace_span
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.engine.core import EngineCore
 
@@ -286,16 +287,30 @@ class _InprocEnginePool:
         first = True
         while True:
             try:
-                if first and block:
-                    kind, payload = eng.input_q.get(timeout=0.05)
-                else:
-                    kind, payload = eng.input_q.get_nowait()
+                with trace_span("FT await input reference", "ipc_wait"):
+                    if first and block:
+                        kind, payload = eng.input_q.get(timeout=0.05)
+                    else:
+                        kind, payload = eng.input_q.get_nowait()
             except queue.Empty:
                 return
             first = False
             if kind == _ADD:
-                req, wave = eng.core.preprocess_add_request(payload)
-                eng.core.add_request(req, wave)
+                with trace_span(
+                    "Core preprocess request", "core_schedule"
+                ) as preprocess_span:
+                    req, wave = eng.core.preprocess_add_request(payload)
+                    if preprocess_span:
+                        preprocess_span.finish_timing()
+                        preprocess_span.add_arg("request_id", req.request_id)
+                with trace_span(
+                    "FT add request to Core (reference)", "ft_handoff"
+                ) as span:
+                    eng.core.add_request(req, wave)
+                    if span:
+                        span.finish_timing()
+                        span.add_arg("request_id", req.request_id)
+                        span.add_arg("engine_index", eng.index)
             elif kind == _ABORT:
                 if payload:
                     eng.core.abort_requests(payload)
@@ -308,37 +323,47 @@ class _InprocEnginePool:
         owner: int,
         outputs: EngineCoreOutputs,
     ) -> None:
-        with self._client_lock:
-            client = self._clients.get(owner)
-        if client is None:
-            raise RuntimeError(
-                f"engine {eng.index} produced output for unknown frontend {owner}"
-            )
+        with trace_span(
+            "FT route output references", "ft_handoff"
+        ) as span:
+            with self._client_lock:
+                client = self._clients.get(owner)
+            if client is None:
+                raise RuntimeError(
+                    f"engine {eng.index} produced output for unknown frontend {owner}"
+                )
 
-        output_ids = {output.request_id for output in outputs.outputs}
-        finished_ids = {
-            output.request_id for output in outputs.outputs if output.finished
-        }
-        if outputs.finished_requests:
-            finished_ids.update(outputs.finished_requests)
+            output_ids = {output.request_id for output in outputs.outputs}
+            finished_ids = {
+                output.request_id for output in outputs.outputs if output.finished
+            }
+            if outputs.finished_requests:
+                finished_ids.update(outputs.finished_requests)
 
-        with self._route_lock:
-            for request_id in output_ids | finished_ids:
-                route_owner = self._req_owner.get(request_id)
-                route_engine = self._req_engine.get(request_id)
-                if route_owner != owner or route_engine != eng.index:
-                    raise RuntimeError(
-                        f"request {request_id!r} output route mismatch: "
-                        f"expected frontend={route_owner}, engine={route_engine}; "
-                        f"got frontend={owner}, engine={eng.index}"
-                    )
-            for request_id in finished_ids:
-                self._req_owner.pop(request_id)
-                self._req_engine.pop(request_id)
-                eng.inflight -= 1
+            with self._route_lock:
+                for request_id in output_ids | finished_ids:
+                    route_owner = self._req_owner.get(request_id)
+                    route_engine = self._req_engine.get(request_id)
+                    if route_owner != owner or route_engine != eng.index:
+                        raise RuntimeError(
+                            f"request {request_id!r} output route mismatch: "
+                            f"expected frontend={route_owner}, "
+                            f"engine={route_engine}; got frontend={owner}, "
+                            f"engine={eng.index}"
+                        )
+                for request_id in finished_ids:
+                    self._req_owner.pop(request_id)
+                    self._req_engine.pop(request_id)
+                    eng.inflight -= 1
 
-        outputs.engine_index = eng.index
-        client._deliver(eng.index, outputs)
+            outputs.engine_index = eng.index
+            client._deliver(eng.index, outputs)
+            if span:
+                span.finish_timing()
+                span.add_arg("engine_index", eng.index)
+                span.add_arg("frontend_index", owner)
+                span.add_arg("output_count", len(outputs.outputs))
+                span.add_arg("finished_count", len(finished_ids))
 
     def _deliver_error(self, exc: BaseException) -> None:
         with self._client_lock:
@@ -356,36 +381,57 @@ class _InprocEnginePool:
         for eng in self._engines:
             if eng.exc is not None:
                 raise eng.exc
-        with self._route_lock:
-            request_id = request.request_id
-            existing_engine = self._req_engine.get(request_id)
-            if existing_engine is not None:
-                existing_owner = self._req_owner[request_id]
-                if existing_owner != owner:
-                    raise ValueError(
-                        f"request {request_id!r} belongs to frontend "
-                        f"{existing_owner}, not {owner}"
-                    )
-                if engine_index is not None and engine_index != existing_engine:
-                    raise ValueError(
-                        f"request {request_id!r} continuation changed engine "
-                        f"from {existing_engine} to {engine_index}"
-                    )
-                eng = self._engines[existing_engine]
+        with trace_span("FT route request reference", "ft_handoff") as route_span:
+            with self._route_lock:
+                request_id = request.request_id
+                existing_engine = self._req_engine.get(request_id)
+                if existing_engine is not None:
+                    existing_owner = self._req_owner[request_id]
+                    if existing_owner != owner:
+                        raise ValueError(
+                            f"request {request_id!r} belongs to frontend "
+                            f"{existing_owner}, not {owner}"
+                        )
+                    if engine_index is not None and engine_index != existing_engine:
+                        raise ValueError(
+                            f"request {request_id!r} continuation changed engine "
+                            f"from {existing_engine} to {engine_index}"
+                        )
+                    eng = self._engines[existing_engine]
+                    request.client_index = owner
+                    with trace_span(
+                        "FT enqueue request reference", "ft_handoff"
+                    ) as enqueue_span:
+                        eng.input_q.put((_ADD, request))
+                        if enqueue_span:
+                            enqueue_span.finish_timing()
+                            enqueue_span.add_arg("engine_index", eng.index)
+                    if route_span:
+                        route_span.finish_timing()
+                        route_span.add_arg("engine_index", eng.index)
+                        route_span.add_arg("continuation", True)
+                    return
+                eng = (
+                    self._engines[engine_index]
+                    if engine_index is not None
+                    else min(self._engines, key=lambda item: item.inflight)
+                )
+                eng.inflight += 1
+                self._req_engine[request_id] = eng.index
+                self._req_owner[request_id] = owner
+                self._owner_submitted[owner] += 1
                 request.client_index = owner
-                eng.input_q.put((_ADD, request))
-                return
-            eng = (
-                self._engines[engine_index]
-                if engine_index is not None
-                else min(self._engines, key=lambda item: item.inflight)
-            )
-            eng.inflight += 1
-            self._req_engine[request_id] = eng.index
-            self._req_owner[request_id] = owner
-            self._owner_submitted[owner] += 1
-            request.client_index = owner
-        eng.input_q.put((_ADD, request))
+            if route_span:
+                route_span.finish_timing()
+                route_span.add_arg("engine_index", eng.index)
+                route_span.add_arg("continuation", False)
+        with trace_span(
+            "FT enqueue request reference", "ft_handoff"
+        ) as enqueue_span:
+            eng.input_q.put((_ADD, request))
+            if enqueue_span:
+                enqueue_span.finish_timing()
+                enqueue_span.add_arg("engine_index", eng.index)
 
     def pick_engine(self) -> int:
         with self._route_lock:
@@ -598,25 +644,41 @@ class AsyncInprocClient:
     def _deliver(self, engine_index: int, item) -> None:
         if self._closed:
             return
-        if self._sharded_frontend:
-            self._engine_output_qs[engine_index].put(item)
-            return
-        loop = self._loop
-        q = self._output_q
-        if loop is None or q is None:
-            return
-        try:
-            loop.call_soon_threadsafe(q.put_nowait, item)
-        except RuntimeError:
-            if not self._closed:
-                raise
+        with trace_span(
+            "FT enqueue output references", "ft_handoff"
+        ) as span:
+            if self._sharded_frontend:
+                self._engine_output_qs[engine_index].put(item)
+                delivery = "shard_queue"
+            else:
+                loop = self._loop
+                q = self._output_q
+                if loop is None or q is None:
+                    return
+                try:
+                    loop.call_soon_threadsafe(q.put_nowait, item)
+                except RuntimeError:
+                    if not self._closed:
+                        raise
+                delivery = "event_loop"
+            if span:
+                span.finish_timing()
+                span.add_arg("engine_index", engine_index)
+                span.add_arg("delivery", delivery)
 
     async def get_supported_tasks_async(self) -> tuple:
         return self._pool.get_supported_tasks()
 
     async def add_request_async(self, request, engine_index: int | None = None) -> None:
         self._ensure_started()
-        self._pool.submit(request, self.client_index, engine_index)
+        with trace_span(
+            "FT API submit request (reference)", "ft_handoff"
+        ) as span:
+            self._pool.submit(request, self.client_index, engine_index)
+            if span:
+                span.finish_timing()
+                span.add_arg("request_id", request.request_id)
+                span.add_arg("frontend_index", self.client_index)
 
     def pick_engine(self) -> int:
         return self._pool.pick_engine()
@@ -627,7 +689,8 @@ class AsyncInprocClient:
     async def get_output_async(self) -> EngineCoreOutputs:
         self._ensure_started()
         assert self._output_q is not None
-        item = await self._output_q.get()
+        with trace_span("Frontend await output reference", "ipc_wait"):
+            item = await self._output_q.get()
         if isinstance(item, BaseException):
             raise item
         return item

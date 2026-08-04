@@ -214,20 +214,40 @@ class AsyncLLM(EngineClient):
         except RuntimeError:
             pass
 
+        process_wide_ft_profile = (
+            os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
+        )
+        if process_wide_ft_profile and os.environ.get("VLLM_FT_INPROC", "0") != "1":
+            raise ValueError(
+                "VLLM_FT_PROFILE_PROCESS_WIDE=1 requires VLLM_FT_INPROC=1"
+            )
+        if process_wide_ft_profile and (
+            vllm_config.profiler_config.profiler != "torch"
+            or vllm_config.profiler_config.ignore_frontend
+        ):
+            raise ValueError(
+                "VLLM_FT_PROFILE_PROCESS_WIDE=1 requires a Torch profiler "
+                "with ignore_frontend=false"
+            )
+
         if (
             vllm_config.profiler_config.profiler == "torch"
             and not vllm_config.profiler_config.ignore_frontend
         ):
             profiler_dir = vllm_config.profiler_config.torch_profiler_dir
+            activities = [torch.profiler.ProfilerActivity.CPU]
+            if process_wide_ft_profile:
+                activities.append(torch.profiler.ProfilerActivity.CUDA)
             logger.info(
-                "Torch profiler enabled. AsyncLLM CPU traces will be collected under %s",  # noqa: E501
+                "Torch profiler enabled. AsyncLLM %s traces will be collected under %s",  # noqa: E501
+                "process-wide CPU+CUDA"
+                if process_wide_ft_profile
+                else "CPU",
                 profiler_dir,
             )
             worker_name = f"{socket.gethostname()}_{os.getpid()}.async_llm"
             self.profiler = torch.profiler.profile(
-                activities=[
-                    torch.profiler.ProfilerActivity.CPU,
-                ],
+                activities=activities,
                 with_stack=vllm_config.profiler_config.torch_profiler_with_stack,
                 on_trace_ready=torch.profiler.tensorboard_trace_handler(
                     profiler_dir,
@@ -986,21 +1006,35 @@ class AsyncLLM(EngineClient):
         # collects only the AsyncLLM (frontend) CPU trace, which under
         # free-threading captures every thread in the process (event loop +
         # frontend shard threads + engine step threads' CPU-side ops).
+        # VLLM_FT_PROFILE_PROCESS_WIDE=1 uses that single AsyncLLM-owned
+        # session for both CPU and CUDA activity across all in-process engines.
         _frontend_only = os.environ.get("VLLM_FT_PROFILE_FRONTEND_ONLY", "0") == "1"
+        _process_wide = (
+            os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
+        )
         coros = []
-        if not _frontend_only:
+        if not (_frontend_only or _process_wide):
             coros.append(self.engine_core.profile_async(True, profile_prefix))
         if self.profiler is not None:
-            coros.append(asyncio.to_thread(self.profiler.start))
+            if _process_wide:
+                self.profiler.start()
+            else:
+                coros.append(asyncio.to_thread(self.profiler.start))
         await asyncio.gather(*coros)
 
     async def stop_profile(self) -> None:
         _frontend_only = os.environ.get("VLLM_FT_PROFILE_FRONTEND_ONLY", "0") == "1"
+        _process_wide = (
+            os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
+        )
         coros = []
-        if not _frontend_only:
+        if not (_frontend_only or _process_wide):
             coros.append(self.engine_core.profile_async(False))
         if self.profiler is not None:
-            coros.append(asyncio.to_thread(self.profiler.stop))
+            if _process_wide:
+                self.profiler.stop()
+            else:
+                coros.append(asyncio.to_thread(self.profiler.stop))
         await asyncio.gather(*coros)
 
     async def reset_mm_cache(self) -> None:

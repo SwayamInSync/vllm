@@ -1510,16 +1510,24 @@ class EngineCoreProc(EngineCore):
                     if request_type == EngineCoreRequestType.ADD:
                         with trace_span(
                             "Core decode request (msgpack)", "api_core_ipc"
-                        ):
+                        ) as span:
                             req: EngineCoreRequest = add_request_decoder.decode(
                                 data_frames
                             )
-                        with trace_span("Core preprocess request", "core_schedule"):
+                            if span:
+                                span.finish_timing()
+                                span.add_arg("request_id", req.request_id)
+                        with trace_span(
+                            "Core preprocess request", "core_schedule"
+                        ) as span:
                             try:
                                 request = self.preprocess_add_request(req)
                             except Exception:
                                 self._handle_request_preproc_error(req)
                                 continue
+                            if span:
+                                span.finish_timing()
+                                span.add_arg("request_id", req.request_id)
                     else:
                         with trace_span(
                             "Core decode request (msgpack)", "api_core_ipc"
@@ -1541,6 +1549,8 @@ class EngineCoreProc(EngineCore):
                         if span:
                             span.finish_timing()
                             span.add_arg("request_type", request_type.name)
+                            if request_type == EngineCoreRequestType.ADD:
+                                span.add_arg("request_id", request[0].request_id)
 
     def process_output_sockets(
         self, output_paths: list[str], coord_output_path: str | None, engine_index: int
