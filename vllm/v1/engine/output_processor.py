@@ -69,6 +69,11 @@ class _NullCtx:
 
 
 _NULL_CTX = _NullCtx()
+_TRACE_OUTPUT_STAGES = os.environ.get("VLLM_TRACE_OUTPUT_STAGES", "0") == "1"
+
+
+def _output_stage_span(enabled: bool, name: str):
+    return trace_span(name, "frontend_stage") if enabled else _NULL_CTX
 
 
 class RequestOutputCollector:
@@ -682,6 +687,7 @@ class OutputProcessor:
         (``_process_outputs_serial``) is used. Both produce identical outputs.
         """
         with trace_span("Frontend process outputs", "frontend") as span:
+            trace_output_stages = _TRACE_OUTPUT_STAGES and bool(span)
             if (
                 self._ft_pool is not None
                 and len(engine_core_outputs) >= self._ft_min_batch
@@ -693,7 +699,10 @@ class OutputProcessor:
                 )
             else:
                 result = self._process_outputs_serial(
-                    engine_core_outputs, engine_core_timestamp, iteration_stats
+                    engine_core_outputs,
+                    engine_core_timestamp,
+                    iteration_stats,
+                    trace_output_stages=trace_output_stages,
                 )
             if span:
                 span.finish_timing()
@@ -923,6 +932,8 @@ class OutputProcessor:
         engine_core_outputs: list[EngineCoreOutput],
         engine_core_timestamp: float | None = None,
         iteration_stats: IterationStats | None = None,
+        *,
+        trace_output_stages: bool = False,
     ) -> OutputProcessorOutput:
         """
         Process the EngineCoreOutputs:
@@ -956,9 +967,16 @@ class OutputProcessor:
                 continue
 
             # 1) Compute stats for this iteration.
-            self._update_stats_from_output(
-                req_state, engine_core_output, engine_core_timestamp, iteration_stats
-            )
+            with _output_stage_span(
+                trace_output_stages,
+                "Frontend update output stats",
+            ):
+                self._update_stats_from_output(
+                    req_state,
+                    engine_core_output,
+                    engine_core_timestamp,
+                    iteration_stats,
+                )
 
             new_token_ids = engine_core_output.new_token_ids
             pooling_output = engine_core_output.pooling_output
@@ -981,56 +999,86 @@ class OutputProcessor:
                 assert req_state.detokenizer is not None
                 assert req_state.logprobs_processor is not None
                 # 2) Detokenize the token ids into text and perform stop checks.
-                stop_string = req_state.detokenizer.update(
-                    new_token_ids, finish_reason == FinishReason.STOP
-                )
+                with _output_stage_span(
+                    trace_output_stages,
+                    "Frontend incremental detokenize",
+                ):
+                    stop_string = req_state.detokenizer.update(
+                        new_token_ids,
+                        finish_reason == FinishReason.STOP,
+                    )
                 if stop_string:
                     finish_reason = FinishReason.STOP
                     stop_reason = stop_string
 
                 # 3) Compute sample and prompt logprobs for request,
                 # if required.
-                req_state.logprobs_processor.update_from_output(engine_core_output)
+                with _output_stage_span(
+                    trace_output_stages,
+                    "Frontend process logprobs",
+                ):
+                    req_state.logprobs_processor.update_from_output(
+                        engine_core_output
+                    )
 
             # 4) Create and handle RequestOutput objects.
-            if request_output := req_state.make_request_output(
-                new_token_ids,
-                pooling_output,
-                finish_reason,
-                stop_reason,
-                kv_transfer_params,
+            with _output_stage_span(
+                trace_output_stages,
+                "Frontend build RequestOutput",
             ):
+                request_output = req_state.make_request_output(
+                    new_token_ids,
+                    pooling_output,
+                    finish_reason,
+                    stop_reason,
+                    kv_transfer_params,
+                )
+            if request_output:
                 if req_state.streaming_input:
                     request_output.finished = False
 
-                if req_state.queue is not None:
-                    # AsyncLLM: put into queue for handling by generate().
-                    req_state.queue.put(request_output)
-                else:
-                    # LLMEngine: return list of RequestOutputs.
-                    request_outputs.append(request_output)
+                with _output_stage_span(
+                    trace_output_stages,
+                    "Frontend publish RequestOutput",
+                ):
+                    if req_state.queue is not None:
+                        # AsyncLLM: put into queue for handling by generate().
+                        req_state.queue.put(request_output)
+                    else:
+                        # LLMEngine: return list of RequestOutputs.
+                        request_outputs.append(request_output)
 
             # Free completed requests.
             if finish_reason is not None:
-                if req_state.streaming_input:
-                    if req_state.input_chunk_queue:
-                        update = req_state.input_chunk_queue.popleft()
-                        req_state.apply_streaming_update(update)
+                with _output_stage_span(
+                    trace_output_stages,
+                    "Frontend finish request",
+                ):
+                    if req_state.streaming_input:
+                        if req_state.input_chunk_queue:
+                            update = req_state.input_chunk_queue.popleft()
+                            req_state.apply_streaming_update(update)
+                        else:
+                            req_state.input_chunk_queue = None
                     else:
-                        req_state.input_chunk_queue = None
-                else:
-                    self._finish_request(req_state)
-                    if not engine_core_output.finished:
-                        # If req not finished in EngineCore, but Detokenizer
-                        # detected stop string, abort needed in EngineCore.
-                        reqs_to_abort.append(req_id)
+                        self._finish_request(req_state)
+                        if not engine_core_output.finished:
+                            # If req not finished in EngineCore, but Detokenizer
+                            # detected stop string, abort needed in EngineCore.
+                            reqs_to_abort.append(req_id)
 
-                    # Track per-request stats
-                    self._update_stats_from_finished(
-                        req_state, finish_reason, iteration_stats
-                    )
-                    if self.tracing_enabled:
-                        self.do_tracing(engine_core_output, req_state, iteration_stats)
+                        # Track per-request stats
+                        self._update_stats_from_finished(
+                            req_state,
+                            finish_reason,
+                            iteration_stats,
+                        )
+                        if self.tracing_enabled:
+                            self.do_tracing(
+                                engine_core_output,
+                                req_state,
+                                iteration_stats,
+                            )
 
         return OutputProcessorOutput(
             request_outputs=request_outputs,
