@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import concurrent.futures
 import os
+import queue
 import socket
+import threading
 import time
 import warnings
 from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -53,6 +56,98 @@ from vllm.v1.metrics.prometheus import shutdown_prometheus
 from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
+
+_FT_PROFILE_BROKER_LOCK = threading.Lock()
+_FT_PROFILE_BROKER: "FTProcessWideProfilerBroker | None" = None
+
+
+class FTProcessWideProfilerBroker:
+    """Keep Kineto construction and control on the process main thread."""
+
+    def __init__(self, profiler_config: Any) -> None:
+        activities = [
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+        worker_name = f"{socket.gethostname()}_{os.getpid()}.async_llm"
+        self.profiler = torch.profiler.profile(
+            activities=activities,
+            with_stack=profiler_config.torch_profiler_with_stack,
+            on_trace_ready=torch.profiler.tensorboard_trace_handler(
+                profiler_config.torch_profiler_dir,
+                worker_name=worker_name,
+                use_gzip=profiler_config.torch_profiler_use_gzip,
+            ),
+        )
+        self._commands: queue.Queue[
+            tuple[bool, concurrent.futures.Future[None]]
+        ] = queue.Queue()
+        self._closed = False
+
+    async def control(self, *, start: bool) -> None:
+        if self._closed:
+            raise RuntimeError("FT process-wide profiler broker is closed.")
+        completion: concurrent.futures.Future[None] = (
+            concurrent.futures.Future()
+        )
+        self._commands.put((start, completion))
+        await asyncio.wrap_future(completion)
+
+    def process_pending(self) -> int:
+        processed = 0
+        while True:
+            try:
+                start, completion = self._commands.get_nowait()
+            except queue.Empty:
+                return processed
+            try:
+                if start:
+                    self.profiler.start()
+                else:
+                    self.profiler.stop()
+            except BaseException as exc:
+                completion.set_exception(exc)
+            else:
+                completion.set_result(None)
+            processed += 1
+
+    def close(self) -> None:
+        self._closed = True
+        while True:
+            try:
+                _, completion = self._commands.get_nowait()
+            except queue.Empty:
+                return
+            completion.set_exception(
+                RuntimeError("FT process-wide profiler broker closed.")
+            )
+
+
+def install_ft_process_wide_profiler_broker(
+    broker: FTProcessWideProfilerBroker,
+) -> None:
+    global _FT_PROFILE_BROKER
+    with _FT_PROFILE_BROKER_LOCK:
+        if _FT_PROFILE_BROKER is not None:
+            raise RuntimeError("FT process-wide profiler broker already exists.")
+        _FT_PROFILE_BROKER = broker
+
+
+def remove_ft_process_wide_profiler_broker(
+    broker: FTProcessWideProfilerBroker,
+) -> None:
+    global _FT_PROFILE_BROKER
+    with _FT_PROFILE_BROKER_LOCK:
+        if _FT_PROFILE_BROKER is broker:
+            _FT_PROFILE_BROKER = None
+
+
+def _get_ft_process_wide_profiler_broker() -> FTProcessWideProfilerBroker:
+    with _FT_PROFILE_BROKER_LOCK:
+        broker = _FT_PROFILE_BROKER
+    if broker is None:
+        raise RuntimeError("FT process-wide profiler broker is unavailable.")
+    return broker
 
 
 class InputStreamError(Exception):
@@ -230,9 +325,15 @@ class AsyncLLM(EngineClient):
                 "with ignore_frontend=false"
             )
 
+        brokered_process_wide_profile = (
+            process_wide_ft_profile and client_count > 1
+        )
+        if brokered_process_wide_profile:
+            _get_ft_process_wide_profiler_broker()
         if (
             vllm_config.profiler_config.profiler == "torch"
             and not vllm_config.profiler_config.ignore_frontend
+            and not brokered_process_wide_profile
         ):
             profiler_dir = vllm_config.profiler_config.torch_profiler_dir
             activities = [torch.profiler.ProfilerActivity.CPU]
@@ -257,6 +358,12 @@ class AsyncLLM(EngineClient):
             )
         else:
             self.profiler = None
+            if brokered_process_wide_profile:
+                logger.info(
+                    "FT API frontend %d delegates process-wide profiling to "
+                    "the main-thread broker.",
+                    client_index,
+                )
 
     @classmethod
     def from_vllm_config(
@@ -1012,14 +1119,14 @@ class AsyncLLM(EngineClient):
         _process_wide = (
             os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
         )
+        if _process_wide:
+            await self._control_process_wide_profile(start=True)
+            return
         coros = []
         if not (_frontend_only or _process_wide):
             coros.append(self.engine_core.profile_async(True, profile_prefix))
         if self.profiler is not None:
-            if _process_wide:
-                self.profiler.start()
-            else:
-                coros.append(asyncio.to_thread(self.profiler.start))
+            coros.append(asyncio.to_thread(self.profiler.start))
         await asyncio.gather(*coros)
 
     async def stop_profile(self) -> None:
@@ -1027,15 +1134,27 @@ class AsyncLLM(EngineClient):
         _process_wide = (
             os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
         )
+        if _process_wide:
+            await self._control_process_wide_profile(start=False)
+            return
         coros = []
         if not (_frontend_only or _process_wide):
             coros.append(self.engine_core.profile_async(False))
         if self.profiler is not None:
-            if _process_wide:
-                self.profiler.stop()
-            else:
-                coros.append(asyncio.to_thread(self.profiler.stop))
+            coros.append(asyncio.to_thread(self.profiler.stop))
         await asyncio.gather(*coros)
+
+    async def _control_process_wide_profile(self, *, start: bool) -> None:
+        if self._client_count > 1:
+            broker = _get_ft_process_wide_profiler_broker()
+            await broker.control(start=start)
+        elif self.profiler is not None:
+            if start:
+                self.profiler.start()
+            else:
+                self.profiler.stop()
+        else:
+            raise RuntimeError("FT process-wide profiler is unavailable.")
 
     async def reset_mm_cache(self) -> None:
         await self.renderer.clear_mm_cache_async()

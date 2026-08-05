@@ -19,6 +19,11 @@ from vllm.entrypoints.openai.api_server import (
 from vllm.logger import init_logger
 from vllm.utils.system_utils import decorate_logs
 from vllm.v1.engine.async_inproc_client import InprocEnginePoolFactory
+from vllm.v1.engine.async_llm import (
+    FTProcessWideProfilerBroker,
+    install_ft_process_wide_profiler_broker,
+    remove_ft_process_wide_profiler_broker,
+)
 
 logger = init_logger(__name__)
 
@@ -97,6 +102,23 @@ def run_ft_threaded_api_server(args, **uvicorn_kwargs) -> None:
     listener.listen(socket.SOMAXCONN)
     worker_sockets = [listener.dup() for _ in range(count)]
 
+    profile_broker = None
+    if os.getenv("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1":
+        profiler_config = args.profiler_config
+        if (
+            profiler_config.profiler != "torch"
+            or profiler_config.ignore_frontend
+        ):
+            raise ValueError(
+                "FT process-wide profiling requires a Torch profiler with "
+                "ignore_frontend=false"
+            )
+        profile_broker = FTProcessWideProfilerBroker(profiler_config)
+        install_ft_process_wide_profiler_broker(profile_broker)
+        logger.info(
+            "FT main-thread process-wide CPU+CUDA profiler broker enabled."
+        )
+
     pool_factory = InprocEnginePoolFactory(
         expected_clients=count,
         manager_owned=True,
@@ -148,8 +170,10 @@ def run_ft_threaded_api_server(args, **uvicorn_kwargs) -> None:
 
     try:
         while any(thread.is_alive() for thread in threads):
+            if profile_broker is not None:
+                profile_broker.process_pending()
             try:
-                index, exc = errors.get(timeout=0.5)
+                index, exc = errors.get(timeout=0.05)
             except queue.Empty:
                 continue
             raise RuntimeError(f"FT API frontend thread {index} failed") from exc
@@ -162,6 +186,9 @@ def run_ft_threaded_api_server(args, **uvicorn_kwargs) -> None:
             pass
         for thread in threads:
             thread.join(timeout=30)
+        if profile_broker is not None:
+            profile_broker.close()
+            remove_ft_process_wide_profiler_broker(profile_broker)
         pool_factory.shutdown(timeout=30)
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
