@@ -130,7 +130,7 @@ class CuMemAllocator:
     def __init__(self):
         self.pointer_to_data: dict[int, AllocationData] = {}
         self.current_tag: str = CuMemAllocator.default_tag
-        self.allocator_and_pools: dict[str, Any] = {}
+        self.allocator_and_pools: dict[tuple[str, int], Any] = {}
         # Creating strong references to the two callbacks here to prevent
         # these ephemeral bound-method objects being garbage collected.
         # See discussions in https://github.com/vllm-project/vllm/pull/22724
@@ -174,6 +174,14 @@ class CuMemAllocator:
         )
         return data.handle
 
+    def _own_allocations(self) -> list[tuple[int, AllocationData]]:
+        """In-process engines share the allocator: leave other GPUs' memory alone."""
+        allocations = list(self.pointer_to_data.items())
+        if len({data.handle[0] for _, data in allocations}) > 1:
+            device = torch.cuda.current_device()
+            allocations = [x for x in allocations if x[1].handle[0] == device]
+        return allocations
+
     def sleep(self, offload_tags: tuple[str, ...] | str | None = None) -> None:
         """
         Put the allocator in sleep mode.
@@ -195,7 +203,7 @@ class CuMemAllocator:
         total_bytes = 0
         backup_bytes = 0
 
-        for ptr, data in self.pointer_to_data.items():
+        for ptr, data in self._own_allocations():
             handle = data.handle
             total_bytes += handle[1]
             if data.tag in offload_tags:
@@ -234,7 +242,7 @@ class CuMemAllocator:
             back to GPU memory. If None, all memory allocation will be loaded
             back to GPU memory.
         """
-        for ptr, data in self.pointer_to_data.items():
+        for ptr, data in self._own_allocations():
             if tags is None or data.tag in tags:
                 handle = data.handle
                 create_and_map(handle)
@@ -284,7 +292,7 @@ class CuMemAllocator:
                 # and the memory pool.
                 # to avoid the issue, we keep a reference of the data.
                 # see https://github.com/pytorch/pytorch/issues/146431 .
-                self.allocator_and_pools[tag] = data
+                self.allocator_and_pools[tag, torch.cuda.current_device()] = data
                 yield
                 # PyTorch's bug, calling torch.cuda.empty_cache() will error
                 # when using pluggable allocator, see
@@ -309,10 +317,8 @@ class CuMemAllocator:
 
     def get_current_usage(self) -> int:
         """
-        Get the total number of bytes allocated in the memory pool.
+        Get the total number of bytes allocated in the memory pool on this GPU.
         """
-        sum_bytes: int = 0
-        for ptr, data in self.pointer_to_data.items():
-            handle = data.handle
-            sum_bytes += handle[1]
-        return sum_bytes
+        device = torch.cuda.current_device()
+        handles = [data.handle for data in list(self.pointer_to_data.values())]
+        return sum(handle[1] for handle in handles if handle[0] == device)

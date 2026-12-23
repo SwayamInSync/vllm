@@ -84,16 +84,17 @@ FP4_DTYPE = torch.uint8
 
 logger = init_logger(__name__)
 
-trtllm_gen_workspace_buffer = None
+# By GPU
+trtllm_gen_workspace_buffers: dict[int, torch.Tensor] = {}
 
 
 def _get_trtllm_gen_workspace_buffer():
-    global trtllm_gen_workspace_buffer
-    if trtllm_gen_workspace_buffer is None:
-        trtllm_gen_workspace_buffer = torch.zeros(
+    device = torch.cuda.current_device()
+    if device not in trtllm_gen_workspace_buffers:
+        trtllm_gen_workspace_buffers[device] = torch.zeros(
             envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE, dtype=torch.uint8, device="cuda"
         )
-    return trtllm_gen_workspace_buffer
+    return trtllm_gen_workspace_buffers[device]
 
 
 @triton.jit

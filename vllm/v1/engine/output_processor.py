@@ -549,6 +549,19 @@ class OutputProcessor:
                 max_workers=workers, thread_name_prefix="ft-outproc"
             )
 
+    def prepare_threads(self) -> None:
+        """Copy the tokenizer for each worker now, not at the first large batch."""
+        if self._ft_pool is None or self.tokenizer is None:
+            return
+        barrier = threading.Barrier(self._ft_workers)
+
+        def touch_tokenizer():
+            barrier.wait()
+            self.tokenizer.convert_ids_to_tokens([0])
+
+        for _ in range(self._ft_workers):
+            self._ft_pool.submit(touch_tokenizer)
+
     def get_num_unfinished_requests(self):
         return len(self.request_states)
 

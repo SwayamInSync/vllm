@@ -38,6 +38,15 @@ global_thread_pool = ThreadPoolExecutor(
 )
 atexit.register(global_thread_pool.shutdown)
 
+
+def set_media_thread_count(count: int) -> None:
+    """Resize the pool, which free-threaded serving shares between API servers."""
+    global global_thread_pool
+    global_thread_pool.shutdown(wait=False)
+    global_thread_pool = ThreadPoolExecutor(max_workers=count)
+    atexit.register(global_thread_pool.shutdown)
+
+
 MEDIA_CONNECTOR_REGISTRY = ExtensionManager()
 
 MODALITY_IO_MAP: dict[str, type[MediaIO]] = {

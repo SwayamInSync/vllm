@@ -4,17 +4,22 @@ import argparse
 import asyncio
 import os
 import queue
+import socket
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import copy
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from fastapi import FastAPI
+from prometheus_client import CollectorRegistry
+from starlette.testclient import TestClient
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
@@ -22,10 +27,17 @@ from transformers import PreTrainedTokenizerFast
 from vllm import ft_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.connections import HTTPConnection
+from vllm.device_allocator import cumem
+from vllm.entrypoints.openai.api_server import create_server_socket
+from vllm.entrypoints.openai.ft_threaded_api_server import _make_worker_sockets
+from vllm.entrypoints.serve.instrumentator import metrics as http_metrics
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.tokenizers import hf as hf_tokenizers
+from vllm.tokenizers import maybe_make_thread_pool
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.engine import (
     EngineCoreOutput,
     EngineCoreOutputs,
@@ -34,16 +46,19 @@ from vllm.v1.engine import (
 )
 from vllm.v1.engine import async_inproc_client as aic
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.ft_sharded_frontend import ShardedOutputProcessor
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.executor.uniproc_executor import ModelThread
-from vllm.v1.metrics.stats import IterationStats, PrefillStats
+from vllm.v1.metrics.loggers import PrometheusStatLogger
+from vllm.v1.metrics.stats import IterationStats, PrefillStats, SchedulerStats
 from vllm.v1.outputs import LogprobsLists
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker import workspace
 from vllm.v1.worker.gpu import cudagraph_utils as gu
 
 BLOCK = 16
@@ -88,7 +103,9 @@ def pool():
     pool = object.__new__(aic._InprocEnginePool)
     pool._prehash_min_tokens = 64
     pool._prehash_pool = ThreadPoolExecutor(4)
-    pool._draining = False
+    pool._draining = pool._closed = False
+    pool._route_lock = threading.Lock()
+    pool._req_engine, pool._req_owner = {}, {}
     yield pool
     pool._prehash_pool.shutdown()
 
@@ -103,7 +120,7 @@ def drain_until(pool, eng, done, timeout=10):
     timer.start()
     while not done():
         assert not deadline.is_set(), eng.core.log
-        pool._drain_input(eng, block=True)
+        pool._drain_input(eng, 0.05)
     timer.cancel()
 
 
@@ -164,7 +181,7 @@ def test_messages_for_a_request_being_hashed_keep_their_order(pool):
     eng.input_q.put((aic._ADD, make_request("slow", 32)))
     eng.input_q.put((aic._ABORT, ["slow", "other"]))
     pool._enqueue_add(eng, make_request("short", 16))
-    pool._drain_input(eng, block=False)
+    pool._drain_input(eng, 0)
     assert eng.core.log == [
         ("abort", "other"),
         ("inline", "short"),
@@ -186,22 +203,46 @@ class FakeScheduler:
     """Requests that each need a number of steps."""
 
     def __init__(self):
-        self.left = {}
+        self.left = {}  # request id: [owner, steps, started]
+        self.paused = PauseState.UNPAUSED
+
+    @property
+    def pause_state(self):
+        return self.paused
+
+    def set_pause_state(self, state):
+        self.paused = state
 
     def has_requests(self):
+        if self.paused == PauseState.PAUSED_ALL:
+            return False
+        if self.paused == PauseState.PAUSED_NEW:
+            return any(started for _, _, started in self.left.values())
         return bool(self.left)
 
     def finish_requests(self, request_ids, status):
         assert request_ids is None and status == RequestStatus.FINISHED_ABORTED
-        aborted = [(request_id, owner) for request_id, (owner, _) in self.left.items()]
+        aborted = [(request_id, state[0]) for request_id, state in self.left.items()]
         self.left.clear()
         return aborted
 
 
-class SteppingCore(FakeCore):
+class SteppingCore(aic.InprocEngineCore):
     def __init__(self, hasher):
-        super().__init__(hasher)
+        self.request_block_hasher = hasher
         self.scheduler = FakeScheduler()
+        self.batch_queue = None
+        self._idle_state_callbacks = []
+        self.step_threads, self.cache_resets, self.empty_steps = set(), 0, 0
+        self.waiting_for_grammar = False
+
+    def _reset_caches(self, reset_running_requests=True):
+        self.cache_resets += 1
+
+    def where(self, value):
+        if value == "fail":
+            raise ValueError("no")
+        return threading.current_thread().name, value
 
     def preprocess_add_request(self, request, req=None):
         if request.request_id.startswith("bad"):
@@ -212,18 +253,30 @@ class SteppingCore(FakeCore):
         self.scheduler.left[request.request_id] = [
             request.client_index,
             request.sampling_params.max_tokens,
+            False,
         ]
 
     def step_fn(self):
+        if self.waiting_for_grammar:
+            self.empty_steps += 1
+            return {}, False
         time.sleep(0.005)
         outputs = {}
         for request_id, state in list(self.scheduler.left.items()):
+            if self.scheduler.paused != PauseState.UNPAUSED and not state[2]:
+                continue
+            state[2] = True
             state[1] -= 1
             reason = None if state[1] else FinishReason.LENGTH
-            if reason:
-                del self.scheduler.left[request_id]
-            out = outputs.setdefault(state[0], EngineCoreOutputs(outputs=[]))
+            out = outputs.setdefault(
+                state[0], EngineCoreOutputs(outputs=[], finished_requests=set())
+            )
             out.outputs.append(EngineCoreOutput(request_id, [1], finish_reason=reason))
+            if reason and request_id.startswith("session"):
+                state[1] = 10**9  # waits for its next chunk
+            elif reason:
+                del self.scheduler.left[request_id]
+                out.finished_requests.add(request_id)
         return outputs, True
 
     def post_step(self, model_executed):
@@ -251,11 +304,14 @@ class RecordingClient:
 
 
 @pytest.fixture
-def stepping_pool(pool):
+def stepping_pool(pool, monkeypatch):
     def bad_hash(request):
         raise RuntimeError("bad hash")
 
-    pool._engines = [aic._Engine(0, SteppingCore(bad_hash))]
+    pool._engines = [aic._Engine(i, SteppingCore(bad_hash)) for i in range(2)]
+    for eng in pool._engines:
+        eng.core.finish_early = partial(pool._finish_early, eng)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda index: None)
     pool._clients = {0: RecordingClient()}
     for name in ("_client_lock", "_route_lock", "_lifecycle_lock"):
         setattr(pool, name, threading.Lock())
@@ -264,13 +320,15 @@ def stepping_pool(pool):
     pool.start()
     yield pool
     pool._closed = True
-    pool._engines[0].thread.join(5)
+    for eng in pool._engines:
+        eng.thread.join(5)
 
 
 def submit(pool, request_id, steps, num_tokens=4):
     request = make_request(request_id, num_tokens)
     request.sampling_params = SamplingParams(max_tokens=steps)
     pool.submit(request, 0)
+    return request
 
 
 @pytest.mark.parametrize("num_tokens", [4, 160], ids=["inline", "hashed_elsewhere"])
@@ -317,6 +375,253 @@ def test_shutdown_with_timeout_finishes_requests_and_refuses_new_ones(stepping_p
         "short": FinishReason.LENGTH,
         "endless": FinishReason.ABORT,
     }
+
+
+def client_of(pool):
+    client = object.__new__(aic.AsyncInprocClient)
+    client._pool, client.client_index = pool, 0
+    return client
+
+
+def test_admin_calls_run_on_the_step_thread_of_every_engine(stepping_pool):
+    client = client_of(stepping_pool)
+    futures = stepping_pool.call_all("where", 7)
+    assert [f.result(5) for f in futures] == [
+        ("ft-inproc-engine-0", 7),
+        ("ft-inproc-engine-1", 7),
+    ]
+    result = asyncio.run(client.call_utility_async("where", 7))
+    assert result == ("ft-inproc-engine-0", 7)
+    for method, args in (("where", ("fail",)), ("missing", ())):
+        with pytest.raises(Exception, match=f"Call to {method} method failed"):
+            asyncio.run(client.call_utility_async(method, *args))
+    assert not stepping_pool.engine_dead()
+
+
+def test_api_threads_can_call_while_the_engines_start(stepping_pool, monkeypatch):
+    stepping_pool._closed = True
+    for eng in stepping_pool._engines:
+        eng.thread.join(5)
+    stepping_pool._closed = stepping_pool._started = False
+    start = threading.Thread.start
+
+    def slow_start(thread):
+        if thread.name.startswith("ft-inproc-engine"):
+            time.sleep(0.1)
+        start(thread)
+
+    with ThreadPoolExecutor(4) as api_threads:
+        list(api_threads.map(time.sleep, [0.01] * 4))  # started before the patch
+        monkeypatch.setattr(threading.Thread, "start", slow_start)
+        calls = [api_threads.submit(stepping_pool.call_all, "where", 1) for _ in "1234"]
+        assert all(f.result(5)[1] == 1 for call in calls for f in call.result(5))
+
+
+def test_a_cancelled_admin_call_does_not_stop_the_engine(stepping_pool):
+    future = Future()
+    future.cancel()
+    stepping_pool._engines[0].input_q.put((aic._CALL, (future, "where", (7,))))
+    assert stepping_pool.call_all("where", 8)[0].result(5)[1] == 8
+
+
+@pytest.mark.parametrize("mode", ["abort", "wait", "keep"])
+def test_pause_and_resume(stepping_pool, mode):
+    client, seen = client_of(stepping_pool), stepping_pool._clients[0]
+
+    async def run():
+        submit(stepping_pool, "running", 40)
+        assert (await asyncio.to_thread(seen.seen.get, timeout=5))[1] is None
+        await client.pause_scheduler_async(mode, True)
+        assert await client.is_scheduler_paused_async()
+        assert [e.core.cache_resets for e in stepping_pool._engines] == [1, 1]
+        submit(stepping_pool, "new", 1)
+        await asyncio.sleep(0.1)
+        done = {}
+        while not seen.seen.empty():
+            request_id, reason = seen.seen.get()
+            done[request_id] = reason
+        assert "new" not in done
+        await client.resume_scheduler_async()
+        return done.get("running")
+
+    reason = asyncio.run(run())
+    if mode == "keep":
+        assert reason is None
+        assert seen.finished(2)["running"] == FinishReason.LENGTH
+    else:
+        expected = FinishReason.ABORT if mode == "abort" else FinishReason.LENGTH
+        assert reason == expected
+        assert seen.finished(1) == {"new": FinishReason.LENGTH}
+
+
+def test_a_call_waits_for_prompts_that_are_still_being_hashed(pool):
+    release, inner = threading.Event(), get_request_block_hasher(BLOCK, sha256)
+
+    def hasher(request):
+        assert request.num_tokens < 160 or release.wait(10)
+        return inner(request)
+
+    eng = make_engine(hasher)
+    eng.core.pause = lambda: eng.core.log.append("pause")
+    pool._enqueue_add(eng, make_request("long", 160))
+    eng.input_q.put((aic._CALL, (Future(), "pause", ())))
+    pool._enqueue_add(eng, make_request("long 2", 176))
+    eng.input_q.put((aic._CALL, (Future(), "pause", ())))
+    pool._enqueue_add(eng, make_request("short", 16))
+    threading.Timer(0.1, release.set).start()
+    drain_until(pool, eng, lambda: ("add", "short", 1) in eng.core.log)
+    done = [x if x == "pause" else x[1] for x in eng.core.log if x[0] in ("add", "p")]
+    assert done == ["long", "pause", "long 2", "pause", "short"]
+
+
+def test_a_cancelled_call_still_reaches_every_engine(stepping_pool):
+    busy = stepping_pool._engines[1].core
+    in_step, step = threading.Event(), busy.step_fn
+
+    def long_step():
+        in_step.set()
+        time.sleep(0.3)
+        return step()
+
+    busy.step_fn = long_step
+    request = make_request("a", 4)
+    request.data_parallel_rank = 1
+    request.sampling_params = SamplingParams(max_tokens=100)
+    stepping_pool.submit(request, 0)
+    assert in_step.wait(5)
+
+    async def run():
+        call = client_of(stepping_pool).pause_scheduler_async("abort", True)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(call, 0.05)
+        await asyncio.sleep(0.5)
+
+    asyncio.run(run())
+    paused = [eng.core.is_scheduler_paused() for eng in stepping_pool._engines]
+    assert paused == [True, True]
+
+
+def test_a_chunk_sent_after_one_that_failed_is_answered(stepping_pool):
+    first = make_request("session", 160)  # its hash raises
+    first.resumable = True
+    stepping_pool.submit(first, 0)
+    submit(stepping_pool, "session", 1)
+    client = stepping_pool._clients[0]
+    reasons = [client.seen.get(timeout=5)[1] for _ in range(2)]
+    assert reasons == [FinishReason.ERROR, FinishReason.LENGTH]
+    assert not stepping_pool.engine_dead()
+
+
+def test_admin_calls_fail_when_their_engine_stops(stepping_pool):
+    stepping_pool._deliver_error = lambda exc: None
+    submit(stepping_pool, "endless", 100_000)
+    assert stepping_pool._clients[0].seen.get(timeout=10)[1] is None
+    waiting = stepping_pool.call_all("pause_scheduler", "wait")
+
+    def broken_step():
+        raise RuntimeError("engine failure")
+
+    stepping_pool._engines[0].core.step_fn = broken_step
+    with pytest.raises(EngineDeadError):
+        waiting[0].result(5)
+    with pytest.raises(EngineDeadError):
+        stepping_pool.call_all("where", 1)[0].result(5)
+
+
+def test_calls_that_were_not_started_fail_as_well(pool):
+    eng, futures = make_engine(), [Future(), Future()]
+    eng.backlog.append((aic._CALL, (futures[0], "is_sleeping", ())))
+    eng.input_q.put((aic._CALL, (futures[1], "is_sleeping", ())))
+    pool._fail_calls(eng)
+    assert all(isinstance(f.exception(0), EngineDeadError) for f in futures)
+
+
+def test_requests_that_cannot_run_yet_do_not_spin_the_step_thread(stepping_pool):
+    core = stepping_pool._engines[0].core
+    core.waiting_for_grammar = True
+    submit(stepping_pool, "a", 1)
+    time.sleep(0.3)
+    assert 0 < core.empty_steps <= 320
+    core.waiting_for_grammar = False
+    assert stepping_pool._clients[0].finished(1) == {"a": FinishReason.LENGTH}
+
+
+def test_a_streaming_input_session_keeps_its_engine(stepping_pool):
+    request = make_request("session", 4)
+    request.resumable, prompt = True, request.prompt_token_ids
+    stepping_pool._engines[0].inflight = 5
+    stepping_pool.submit(request, 0)
+    assert request.prompt_token_ids == prompt
+    assert request.prompt_token_ids is not prompt  # both sides extend it
+    assert stepping_pool._clients[0].finished(1) == {"session": FinishReason.LENGTH}
+    stepping_pool._engines[1].inflight = 100
+    assert stepping_pool.request_engine(0, "session") == 1
+    assert stepping_pool._engines[1].inflight == 100
+
+
+def test_engine_config_reaches_every_frontend():
+    def config(max_model_len, num_gpu_blocks):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(max_model_len=max_model_len),
+            cache_config=SimpleNamespace(num_gpu_blocks=num_gpu_blocks),
+        )
+
+    pool = object.__new__(aic._InprocEnginePool)
+    pool._engines = [
+        SimpleNamespace(core=SimpleNamespace(vllm_config=config(length, blocks)))
+        for length, blocks in ((300, 20), (256, 17))
+    ]
+    frontend = config(8192, None)
+    pool.sync_config(frontend)
+    assert frontend == config(256, 37)
+
+
+@pytest.fixture
+def two_gpus(monkeypatch):
+    def select(index):
+        for module, name in (
+            (torch.cuda, "current_device"),
+            (torch.accelerator, "current_device_index"),
+        ):
+            monkeypatch.setattr(module, name, lambda: index)
+
+    return select
+
+
+def test_engines_have_their_own_workspace(two_gpus, monkeypatch):
+    monkeypatch.setattr(workspace, "_managers", {})
+    managers = []
+    for index in range(2):
+        two_gpus(index)
+        workspace.init_workspace_manager(torch.device(f"cuda:{index}"))
+        managers.append(workspace.current_workspace_manager())
+        workspace.lock_workspace()
+    assert [m._device.index for m in managers] == [0, 1]
+    for index in range(2):
+        two_gpus(index)
+        assert workspace.current_workspace_manager() is managers[index]
+    workspace.reset_workspace_manager()
+    assert workspace._managers == {0: managers[0]}
+
+
+def test_sleep_leaves_the_other_gpu_alone(two_gpus, monkeypatch):
+    unmapped = []
+    monkeypatch.setattr(cumem, "unmap_and_release", unmapped.append)
+    monkeypatch.setattr(cumem, "create_and_map", unmapped.remove)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    allocator = cumem.CuMemAllocator()
+    handles = [(index, 1024, 100 + index, 0) for index in range(2)]
+    for handle in handles:
+        allocator._python_malloc_callback(handle)
+    two_gpus(1)
+    assert allocator.get_current_usage() == 1024
+    allocator.sleep(offload_tags=())
+    assert unmapped == [handles[1]]
+    allocator.wake_up()
+    assert unmapped == []
+    del allocator.pointer_to_data[101]
+    allocator.sleep(offload_tags=())  # one GPU: the calling thread does not matter
+    assert unmapped == [handles[0]]
 
 
 @pytest.fixture
@@ -480,6 +785,21 @@ def test_defaults_turn_everything_on(ft_env, args, engines, threads, shards, poo
     assert (args.data_parallel_size, args.api_server_count) == (1, 1)
 
 
+def test_one_torch_profiler_for_the_whole_process(ft_env, monkeypatch):
+    monkeypatch.setenv("VLLM_FT_PROFILE_PROCESS_WIDE", "")
+    for profiler, expected in ((None, ""), ("cuda", ""), ("torch", "1")):
+        monkeypatch.setenv("VLLM_FT_INPROC", "")
+        config = SimpleNamespace(profiler=profiler, ignore_frontend=False)
+        ft_config.configure_serving(serve_args(profiler_config=config))
+        assert os.environ["VLLM_FT_PROFILE_PROCESS_WIDE"] == expected
+
+
+def test_statistics_stay_on_with_several_api_threads(ft_env):
+    args = serve_args(data_parallel_size=2, disable_log_stats=False)
+    ft_config.configure_serving(args)
+    assert not args.disable_log_stats
+
+
 def test_explicit_values_win(ft_env, monkeypatch):
     monkeypatch.setenv("VLLM_FT_INPROC_ENGINES", "2")
     monkeypatch.setenv("VLLM_FT_MODEL_THREAD", "0")
@@ -497,6 +817,14 @@ def test_explicit_values_win(ft_env, monkeypatch):
         dict(data_parallel_rank=0),
         dict(distributed_executor_backend="mp"),
         dict(enable_elastic_ep=True),
+        dict(enable_expert_parallel=True),
+        dict(data_parallel_backend="ray"),
+        dict(enable_dbo=True),
+        dict(kv_transfer_config={"kv_connector": "NixlConnector"}),
+        dict(ec_transfer_config={"ec_connector": "x"}),
+        dict(kv_offloading_size=4.0),
+        dict(numa_bind=True),
+        dict(profiler_config=SimpleNamespace(profiler="torch", ignore_frontend=True)),
     ],
 )
 def test_unsupported_layouts_keep_processes(ft_env, args):
@@ -722,15 +1050,16 @@ class ShardClient:
 
 
 @pytest.fixture
-def sharded_llm():
+def sharded_llm(request):
+    stats = getattr(request, "param", False)
     llm = object.__new__(AsyncLLM)
     llm.engine_core = ShardClient()
     llm.output_processor = ShardedOutputProcessor(
         llm.engine_core,
         word_tokenizer(),
-        log_stats=False,
+        log_stats=stats,
         stream_interval=1,
-        tracing_enabled=False,
+        tracing_enabled=stats,
         num_shards=2,
     )
     llm._ft_sharded, llm.log_requests, llm.output_handler = True, False, None
@@ -816,3 +1145,112 @@ def test_output_threads_deliver_what_is_queued_before_they_stop(sharded_llm):
     processor.start(error_cb=errors.append)
     processor.shutdown()
     assert not errors and not processor.has_unfinished_requests()
+
+
+@pytest.mark.parametrize("sharded_llm", [True], indirect=True)
+def test_output_threads_record_statistics_and_traces(sharded_llm, monkeypatch):
+    spans, records = [], []
+    monkeypatch.setattr(
+        "vllm.v1.engine.output_processor.instrument_manual",
+        lambda **kwargs: spans.append(kwargs["span_name"]),
+    )
+    sharded_llm.test_loop.run_until_complete(add_two_answers(sharded_llm, "p"))
+    processor = sharded_llm.output_processor
+    processor.start(record=lambda outputs, stats: records.append((outputs, stats)))
+    for index in range(2):
+        last = EngineCoreOutput(f"{index}_p", [5], finish_reason=FinishReason.LENGTH)
+        batch = EngineCoreOutputs(outputs=[last], scheduler_stats=SchedulerStats())
+        sharded_llm.engine_core.queues[index].put(batch)
+    processor.shutdown()
+    assert spans == ["llm_request"] * 2
+    assert sum(stats.num_generation_tokens for _, stats in records) == 2
+    assert all(outputs.scheduler_stats is not None for outputs, _ in records)
+
+
+def test_api_threads_share_one_set_of_loggers(monkeypatch):
+    built, recorded = [], []
+
+    class Prometheus(PrometheusStatLogger):
+        def __init__(self, vllm_config, engine_indexes):
+            built.append(engine_indexes)
+
+        def record(self, *args, engine_idx, **kwargs):
+            recorded.append((threading.current_thread().name, engine_idx))
+            if engine_idx == 0:
+                raise ValueError("a logger that fails")
+
+        def log_engine_initialized(self):
+            pass
+
+    monkeypatch.setattr("vllm.v1.metrics.loggers.PrometheusStatLogger", Prometheus)
+    factory = aic.InprocEnginePoolFactory(expected_clients=4)
+    make = partial(
+        factory.stat_loggers,
+        vllm_config=None,
+        engine_idxs=[0, 1],
+        enable_default_loggers=False,
+    )
+    with ThreadPoolExecutor(4) as threads:
+        loggers = {id(f.result()) for f in [threads.submit(make) for _ in range(4)]}
+    assert len(loggers) == 1 and built == [[0, 1]]
+    for engine_idx in (0, 1):
+        make().record(None, None, engine_idx=engine_idx)
+    make().log()
+    factory.shutdown()
+    deadline = time.monotonic() + 5
+    while any(t.name == "ft-stats" for t in threading.enumerate()):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert recorded == [("ft-stats", 0), ("ft-stats", 1)]
+
+
+def test_http_requests_of_every_api_thread_are_counted(monkeypatch):
+    registry = CollectorRegistry()
+    monkeypatch.setattr(http_metrics, "get_prometheus_registry", lambda: registry)
+    clients = []
+    for _ in range(2):
+        app = FastAPI()
+        app.get("/x")(lambda: {})
+        http_metrics.attach_router(app)
+        clients.append(TestClient(app))
+    for client, count in zip(clients, (3, 5)):
+        for _ in range(count):
+            client.get("/x")
+    labels = {"handler": "/x", "method": "GET", "status": "2xx"}
+    assert registry.get_sample_value("http_requests_total", labels) == 8
+    assert clients[0].get("/metrics").text == clients[1].get("/metrics").text
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", "x")
+    first, second = [http_metrics._get_http_metrics(CollectorRegistry()) for _ in "12"]
+    assert first is second
+
+
+def test_the_port_stays_closed_until_the_api_servers_listen():
+    listener = create_server_socket(("127.0.0.1", 0))
+    sockets = _make_worker_sockets(listener, 2)
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(listener.getsockname(), 1)
+    sockets[1].listen()
+    socket.create_connection(listener.getsockname(), 1).close()
+    for sock in (listener, *sockets):
+        sock.close()
+
+
+def test_output_threads_copy_the_tokenizer_before_the_first_batch(monkeypatch):
+    monkeypatch.setenv("VLLM_FT_TOKENIZER_THREADLOCAL", "1")
+    monkeypatch.setenv("VLLM_FT_THREADED_OUTPUT", "1")
+    monkeypatch.setenv("VLLM_FT_OUTPUT_THREADS", "3")
+    tokenizer = word_tokenizer()
+    maybe_make_thread_pool(tokenizer, 1)
+    copied_by = []
+    deepcopy = hf_tokenizers.copy.deepcopy
+
+    def record(x):
+        copied_by.append(threading.get_ident())
+        return deepcopy(x)
+
+    monkeypatch.setattr(hf_tokenizers.copy, "deepcopy", record)
+    processor = OutputProcessor(tokenizer, log_stats=False)
+    processor.prepare_threads()
+    processor._ft_pool.shutdown()
+    # Each by the thread that uses it: another thread's copy is about 5% slower.
+    assert len(set(copied_by)) == 3

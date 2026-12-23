@@ -12,16 +12,16 @@ from vllm.model_executor.layers.fused_moe.fused_moe import try_get_optimal_moe_c
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
 
-_lora_aux_cuda_stream: torch.cuda.Stream | None = None
+_lora_aux_cuda_streams: dict[int, torch.cuda.Stream] = {}
 
 
 def _get_lora_aux_cuda_stream() -> torch.cuda.Stream | None:
-    if not envs.VLLM_LORA_ENABLE_DUAL_STREAM:
+    if not envs.VLLM_LORA_ENABLE_DUAL_STREAM or not current_platform.is_cuda_alike():
         return None
-    global _lora_aux_cuda_stream
-    if _lora_aux_cuda_stream is None and current_platform.is_cuda_alike():
-        _lora_aux_cuda_stream = torch.cuda.Stream()
-    return _lora_aux_cuda_stream
+    device = torch.cuda.current_device()
+    if device not in _lora_aux_cuda_streams:
+        _lora_aux_cuda_streams[device] = torch.cuda.Stream()
+    return _lora_aux_cuda_streams[device]
 
 
 class LoRAMappingType(Enum):
