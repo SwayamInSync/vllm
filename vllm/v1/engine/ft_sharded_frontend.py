@@ -30,7 +30,10 @@ from __future__ import annotations
 import threading
 
 from vllm.logger import init_logger
-from vllm.v1.engine.output_processor import OutputProcessor
+from vllm.v1.engine.output_processor import (
+    OutputProcessor,
+    enable_threadsafe_collector,
+)
 from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
@@ -51,6 +54,7 @@ class ShardedOutputProcessor:
         tracing_enabled: bool,
         num_shards: int,
     ):
+        enable_threadsafe_collector()
         self._client = client
         self._num_shards = num_shards
         self._log_stats = log_stats
@@ -85,9 +89,7 @@ class ShardedOutputProcessor:
         if idx is None:
             idx = self._client.pick_engine(request)
         with self._shard_locks[idx]:
-            self.shards[idx].add_request(
-                request, prompt, parent_req, index, queue
-            )
+            self.shards[idx].add_request(request, prompt, parent_req, index, queue)
         with self._lock:
             self._req_shard[request.request_id] = idx
         return idx

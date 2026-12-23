@@ -45,10 +45,15 @@ from vllm.v1.metrics.stats import (
 # shared empty CPU tensor used as a placeholder pooling output
 EMPTY_CPU_TENSOR = torch.empty(0, device="cpu")
 
-# When the free-threaded sharded frontend runs process_outputs on worker
-# threads (VLLM_FT_FRONTEND_SHARDS > 1), RequestOutputCollector.put is called
-# off the event loop and must marshal the ready-event set back onto the loop.
-_FT_THREADSAFE_COLLECTOR = int(os.environ.get("VLLM_FT_FRONTEND_SHARDS", "0") or "0") > 1
+# Set by the free-threaded sharded frontend, which runs process_outputs on
+# worker threads: RequestOutputCollector.put is then called off the event loop
+# and must marshal the ready-event set back onto the loop.
+_FT_THREADSAFE_COLLECTOR = False
+
+
+def enable_threadsafe_collector() -> None:
+    global _FT_THREADSAFE_COLLECTOR
+    _FT_THREADSAFE_COLLECTOR = True
 
 
 class _NullCtx:
