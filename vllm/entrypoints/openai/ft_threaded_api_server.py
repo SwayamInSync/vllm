@@ -13,6 +13,7 @@ import threading
 import uvloop
 
 from vllm.entrypoints.openai.api_server import (
+    create_server_socket,
     run_server_worker,
     setup_server,
 )
@@ -83,6 +84,23 @@ def _run_worker(
         sock.close()
 
 
+def _make_worker_sockets(listener: socket.socket, count: int) -> list[socket.socket]:
+    if listener.family == socket.AF_UNIX:
+        listener.listen(socket.SOMAXCONN)
+        return [listener.dup() for _ in range(count)]
+    sockets: list[socket.socket] = []
+    try:
+        for _ in range(count):
+            sock = create_server_socket(listener.getsockname())
+            sockets.append(sock)
+            sock.listen(socket.SOMAXCONN)
+    except BaseException:
+        for sock in sockets:
+            sock.close()
+        raise
+    return sockets
+
+
 def run_ft_threaded_api_server(args, **uvicorn_kwargs) -> None:
     """Run N independent uvloops and HTTP stacks in one FT Python process."""
     count = get_ft_api_thread_count()
@@ -99,8 +117,7 @@ def run_ft_threaded_api_server(args, **uvicorn_kwargs) -> None:
 
     decorate_logs("APIServer", skip_if_decorated=True)
     listen_address, listener = setup_server(args)
-    listener.listen(socket.SOMAXCONN)
-    worker_sockets = [listener.dup() for _ in range(count)]
+    worker_sockets = _make_worker_sockets(listener, count)
 
     profile_broker = None
     if os.getenv("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1":
