@@ -85,11 +85,23 @@ class ShardedOutputProcessor:
         stay aligned. The caller must route the EngineCoreRequest to the SAME
         engine (``add_request_async(engine_index=...)``).
         """
-        idx = self._client.get_request_engine(request.request_id)
-        if idx is None:
-            idx = self._client.pick_engine(request)
-        with self._shard_locks[idx]:
-            self.shards[idx].add_request(request, prompt, parent_req, index, queue)
+        reserved = False
+        if self._client.coordinated_routing:
+            idx, reserved = self._client.reserve_request_engine(request)
+        else:
+            idx = self._client.get_request_engine(request.request_id)
+            if idx is None:
+                idx = self._client.pick_engine(request)
+        try:
+            with self._shard_locks[idx]:
+                self.shards[idx].add_request(request, prompt, parent_req, index, queue)
+        except BaseException:
+            if reserved:
+                self._client.cancel_request_reservation(
+                    request.request_id,
+                    idx,
+                )
+            raise
         with self._lock:
             self._req_shard[request.request_id] = idx
         return idx
@@ -172,10 +184,13 @@ class ShardedOutputProcessor:
                 iteration_stats = (
                     IterationStats() if (self._log_stats and num) else None
                 )
-                with self._shard_locks[i]:
-                    processed = shard.process_outputs(
-                        eco.outputs, eco.timestamp, iteration_stats
-                    )
+                try:
+                    with self._shard_locks[i]:
+                        processed = shard.process_outputs(
+                            eco.outputs, eco.timestamp, iteration_stats
+                        )
+                finally:
+                    client.outputs_processed(i, num)
                 if processed.reqs_to_abort:
                     client.abort_requests_threadsafe(processed.reqs_to_abort)
                 # Reclaim shard-routing entries for finished requests.
