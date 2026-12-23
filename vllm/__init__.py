@@ -5,6 +5,7 @@
 # The version.py should be independent library, and we always import the
 # version library first.  Such assumption is critical for some customization.
 from .version import __version__, __version_tuple__  # isort:skip
+import vllm.ft_gil_guard  # noqa: F401  # isort:skip
 
 import typing
 
