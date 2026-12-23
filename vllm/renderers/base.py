@@ -47,6 +47,7 @@ from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
 from .embed_utils import safe_load_prompt_embeds
+from .ft_encode_pool import EncodePool
 from .inputs import (
     DictPrompt,
     EncoderDecoderDictPrompt,
@@ -94,6 +95,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         # Lazy initialization since offline LLM doesn't use async
         self._async_tokenizer: AsyncMicrobatchTokenizer | None = None
+        self._encode_pool: EncodePool | None = None
 
         self.mm_processor: BaseMultiModalProcessor | None = None
         self._readonly_mm_processor: BaseMultiModalProcessor | None = None
@@ -416,11 +418,15 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt: TextPrompt,
         params: TokenizeParams,
     ) -> TokensPrompt:
-        tokenizer = self.get_async_tokenizer()
-        prompt_token_ids = await tokenizer.encode(
-            prompt["prompt"],
-            **params.get_encode_kwargs(),
-        )
+        encode_kwargs = params.get_encode_kwargs()
+        if self._encode_pool is not None:
+            prompt_token_ids = await self._encode_pool.encode(
+                self._encode_tokenizer, prompt["prompt"], encode_kwargs
+            )
+        else:
+            prompt_token_ids = await self.get_async_tokenizer().encode(
+                prompt["prompt"], **encode_kwargs
+            )
 
         return TokensPrompt(prompt_token_ids=prompt_token_ids, **prompt)
 
