@@ -58,6 +58,7 @@ class StructuredOutputManager:
         )
 
         self._grammar_bitmask: torch.Tensor | None = None
+        self._copy_bitmask = os.environ.get("VLLM_FT_MODEL_THREAD", "0") == "1"
         self._full_mask = torch.tensor(-1, dtype=torch.int32)
 
         max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
@@ -310,7 +311,9 @@ class StructuredOutputManager:
         # After finishing with the xgrammar operations, we convert to
         # np.ndarray, because that is much more efficient for serialization
         # and deserialization when sending this to the GPU workers.
-        return bitmask_tensor.numpy()
+        bitmask = bitmask_tensor.numpy()
+        # The model thread may still read this mask when the next one is filled.
+        return bitmask.copy() if self._copy_bitmask else bitmask
 
     def should_fill_bitmask(self, request: "Request") -> bool:
         # NOTE (Hanchen) if enable_in_reasoning is True, it means that

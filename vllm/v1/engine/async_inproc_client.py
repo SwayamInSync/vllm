@@ -47,6 +47,8 @@ import copy
 import os
 import queue
 import threading
+import time
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -56,10 +58,10 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.profiler.ipc_trace import trace_span
-from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
@@ -146,6 +148,8 @@ class _Engine:
         # them meanwhile. Touched only by the step thread.
         self.hashing: dict[str, list[tuple[str, Any]]] = {}
         self.exc: BaseException | None = None
+        self.aborted_all = False
+        self.drained = threading.Event()
 
 
 class _InprocEnginePool:
@@ -194,6 +198,8 @@ class _InprocEnginePool:
         self._supported_tasks: tuple | None = None
         self._started = False
         self._closed = False
+        self._draining = False  # refuse new requests
+        self._aborting = False  # abort the running ones as well
 
     @property
     def num_engines(self) -> int:
@@ -290,6 +296,8 @@ class _InprocEnginePool:
                 self._drain_input(eng, block=not scheduler.has_requests())
                 if self._closed:
                     break
+                if self._draining:
+                    self._handle_drain(eng)
                 if not scheduler.has_requests():
                     continue
                 outputs_by_owner, model_executed = core.step_fn()
@@ -324,11 +332,13 @@ class _InprocEnginePool:
             eng.hashing[payload] = []
         elif kind == _HASHED:
             request, req = payload
+            waiting = eng.hashing.pop(request.request_id)
             if isinstance(req, BaseException):
-                raise req
-            self._admit(eng, request, req)
-            for message in eng.hashing.pop(request.request_id):
-                self._handle_input(eng, *message)
+                self._reject(eng, request, req)
+                return
+            if self._admit(eng, request, req):
+                for message in waiting:
+                    self._handle_input(eng, *message)
         elif kind == _ADD:
             waiting = eng.hashing.get(payload.request_id)
             if waiting is None:
@@ -346,10 +356,54 @@ class _InprocEnginePool:
             if ready:
                 eng.core.abort_requests(ready)
 
-    @staticmethod
-    def _admit(eng: _Engine, request, req: Request | None = None) -> None:
+    def _finish_early(
+        self, eng: _Engine, owner: int, request_ids: list[str], reason: FinishReason
+    ) -> None:
+        outputs = [EngineCoreOutput(r, [], finish_reason=reason) for r in request_ids]
+        self._dispatch_outputs(
+            eng,
+            owner,
+            EngineCoreOutputs(finished_requests=set(request_ids), outputs=outputs),
+        )
+
+    def _reject(self, eng: _Engine, request, exc: BaseException) -> None:
+        """Fail one request, as EngineCoreProc._handle_request_preproc_error does."""
+        logger.error(
+            "Unexpected error pre-processing request %s",
+            request.request_id,
+            exc_info=exc,
+        )
+        self._finish_early(
+            eng, request.client_index, [request.request_id], FinishReason.ERROR
+        )
+
+    def _handle_drain(self, eng: _Engine) -> None:
+        """Runs on the step thread, as EngineCoreProc._handle_shutdown does."""
+        scheduler = eng.core.scheduler
+        if self._aborting and not eng.aborted_all:
+            eng.aborted_all = True
+            by_owner = defaultdict(list)
+            for request_id, owner in scheduler.finish_requests(
+                None, RequestStatus.FINISHED_ABORTED
+            ):
+                by_owner[owner].append(request_id)
+            for owner, request_ids in by_owner.items():
+                self._finish_early(eng, owner, request_ids, FinishReason.ABORT)
+        if not scheduler.has_requests() and not eng.hashing and eng.input_q.empty():
+            eng.drained.set()
+
+    def _admit(self, eng: _Engine, request, req: Request | None = None) -> bool:
+        if self._draining:
+            self._finish_early(
+                eng, request.client_index, [request.request_id], FinishReason.ABORT
+            )
+            return False
         with trace_span("Core preprocess request", "core_schedule") as span:
-            req, wave = eng.core.preprocess_add_request(request, req)
+            try:
+                req, wave = eng.core.preprocess_add_request(request, req)
+            except Exception as exc:  # noqa: BLE001 - only this request fails
+                self._reject(eng, request, exc)
+                return False
             if span:
                 span.finish_timing()
                 span.add_arg("request_id", req.request_id)
@@ -359,6 +413,7 @@ class _InprocEnginePool:
                 span.finish_timing()
                 span.add_arg("request_id", req.request_id)
                 span.add_arg("engine_index", eng.index)
+        return True
 
     def _enqueue_add(self, eng: _Engine, request) -> None:
         """Queue a request, hashing a long prompt off the step thread first."""
@@ -418,6 +473,10 @@ class _InprocEnginePool:
                 finished_ids.update(outputs.finished_requests)
 
             with self._route_lock:
+                # Aborted requests show up again in the scheduler's finished set.
+                finished_ids = {
+                    r for r in finished_ids if r in output_ids or r in self._req_owner
+                }
                 for request_id in output_ids | finished_ids:
                     route_owner = self._req_owner.get(request_id)
                     route_engine = self._req_engine.get(request_id)
@@ -560,6 +619,25 @@ class _InprocEnginePool:
     def run_first(self, method: str, *args):
         with self._admin_lock:
             return getattr(self._engines[0].core, method)(*args)
+
+    def drain(self, timeout: float | None = None) -> None:
+        """Finish running requests within ``timeout`` seconds, abort the rest."""
+        with self._lifecycle_lock:
+            if self._closed or not self._started:
+                return
+            self._draining = True
+        if timeout and not self._wait_drained(timeout):
+            logger.warning("Requests still running after %s s are aborted", timeout)
+        self._aborting = True
+        self._wait_drained(5.0)
+
+    def _wait_drained(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        for eng in self._engines:
+            while not eng.drained.wait(0.05):
+                if time.monotonic() > deadline or not eng.thread.is_alive():
+                    return False
+        return True
 
     def shutdown(self, timeout: float | None = None) -> None:
         with self._lifecycle_lock:
@@ -871,6 +949,10 @@ class AsyncInprocClient:
     ) -> None:
         self._require_exclusive_admin("profile")
         self._pool.run_all("profile", is_start, profile_prefix)
+
+    def drain(self, timeout: float | None = None) -> None:
+        if not self._closed:
+            self._pool.drain(timeout)
 
     def shutdown(self, timeout: float | None = None) -> None:
         if self._closed:

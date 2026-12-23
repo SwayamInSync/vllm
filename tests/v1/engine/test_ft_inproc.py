@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import argparse
+import asyncio
 import os
+import queue
 import sys
 import threading
 import time
@@ -12,26 +14,36 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
 from vllm import ft_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.connections import HTTPConnection
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.engine import (
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    EngineCoreRequest,
+    FinishReason,
+)
 from vllm.v1.engine import async_inproc_client as aic
+from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.ft_sharded_frontend import ShardedOutputProcessor
 from vllm.v1.engine.input_processor import InputProcessor
-from vllm.v1.engine.output_processor import OutputProcessor
+from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.executor.uniproc_executor import ModelThread
 from vllm.v1.metrics.stats import IterationStats, PrefillStats
 from vllm.v1.outputs import LogprobsLists
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu import cudagraph_utils as gu
 
 BLOCK = 16
@@ -76,6 +88,7 @@ def pool():
     pool = object.__new__(aic._InprocEnginePool)
     pool._prehash_min_tokens = 64
     pool._prehash_pool = ThreadPoolExecutor(4)
+    pool._draining = False
     yield pool
     pool._prehash_pool.shutdown()
 
@@ -169,14 +182,141 @@ def test_messages_for_a_request_being_hashed_keep_their_order(pool):
     ]
 
 
-def test_hashing_error_reaches_the_step_thread(pool):
-    def hasher(request):
+class FakeScheduler:
+    """Requests that each need a number of steps."""
+
+    def __init__(self):
+        self.left = {}
+
+    def has_requests(self):
+        return bool(self.left)
+
+    def finish_requests(self, request_ids, status):
+        assert request_ids is None and status == RequestStatus.FINISHED_ABORTED
+        aborted = [(request_id, owner) for request_id, (owner, _) in self.left.items()]
+        self.left.clear()
+        return aborted
+
+
+class SteppingCore(FakeCore):
+    def __init__(self, hasher):
+        super().__init__(hasher)
+        self.scheduler = FakeScheduler()
+
+    def preprocess_add_request(self, request, req=None):
+        if request.request_id.startswith("bad"):
+            raise ValueError("cannot preprocess")
+        return request, 0
+
+    def add_request(self, request, wave):
+        self.scheduler.left[request.request_id] = [
+            request.client_index,
+            request.sampling_params.max_tokens,
+        ]
+
+    def step_fn(self):
+        time.sleep(0.005)
+        outputs = {}
+        for request_id, state in list(self.scheduler.left.items()):
+            state[1] -= 1
+            reason = None if state[1] else FinishReason.LENGTH
+            if reason:
+                del self.scheduler.left[request_id]
+            out = outputs.setdefault(state[0], EngineCoreOutputs(outputs=[]))
+            out.outputs.append(EngineCoreOutput(request_id, [1], finish_reason=reason))
+        return outputs, True
+
+    def post_step(self, model_executed):
+        pass
+
+
+class RecordingClient:
+    def __init__(self):
+        self.seen = queue.Queue()
+
+    def _deliver(self, engine_index, item):
+        assert not isinstance(item, BaseException), item
+        for output in item.outputs:
+            self.seen.put((output.request_id, output.finish_reason))
+
+    def finished(self, count, timeout=10):
+        done = {}
+        deadline = time.monotonic() + timeout
+        while len(done) < count:
+            assert time.monotonic() < deadline, done
+            request_id, reason = self.seen.get(timeout=timeout)
+            if reason is not None:
+                done[request_id] = reason
+        return done
+
+
+@pytest.fixture
+def stepping_pool(pool):
+    def bad_hash(request):
         raise RuntimeError("bad hash")
 
-    eng = make_engine(hasher)
-    pool._enqueue_add(eng, make_request("r", 160))
-    with pytest.raises(RuntimeError, match="bad hash"):
-        drain_until(pool, eng, lambda: False, timeout=5)
+    pool._engines = [aic._Engine(0, SteppingCore(bad_hash))]
+    pool._clients = {0: RecordingClient()}
+    for name in ("_client_lock", "_route_lock", "_lifecycle_lock"):
+        setattr(pool, name, threading.Lock())
+    pool._req_engine, pool._req_owner, pool._owner_submitted = {}, {}, {0: 0}
+    pool._started = pool._closed = pool._aborting = False
+    pool.start()
+    yield pool
+    pool._closed = True
+    pool._engines[0].thread.join(5)
+
+
+def submit(pool, request_id, steps, num_tokens=4):
+    request = make_request(request_id, num_tokens)
+    request.sampling_params = SamplingParams(max_tokens=steps)
+    pool.submit(request, 0)
+
+
+@pytest.mark.parametrize("num_tokens", [4, 160], ids=["inline", "hashed_elsewhere"])
+def test_a_request_that_cannot_be_prepared_fails_alone(stepping_pool, num_tokens):
+    submit(stepping_pool, "running", 40)
+    submit(stepping_pool, "bad", 1, num_tokens)
+    submit(stepping_pool, "later", 2)
+    client = stepping_pool._clients[0]
+    assert client.finished(3) == {
+        "bad": FinishReason.ERROR,
+        "later": FinishReason.LENGTH,
+        "running": FinishReason.LENGTH,
+    }
+    assert not stepping_pool.engine_dead()
+    assert not stepping_pool._req_owner and stepping_pool._engines[0].inflight == 0
+
+
+def test_shutdown_without_timeout_aborts_running_requests(stepping_pool):
+    submit(stepping_pool, "a", 100_000)
+    submit(stepping_pool, "b", 100_000)
+    client = stepping_pool._clients[0]
+    assert client.seen.get(timeout=10)[1] is None
+    start = time.monotonic()
+    stepping_pool.drain(0)
+    assert time.monotonic() - start < 2
+    assert client.finished(2) == {"a": FinishReason.ABORT, "b": FinishReason.ABORT}
+
+
+def test_shutdown_with_timeout_finishes_requests_and_refuses_new_ones(stepping_pool):
+    submit(stepping_pool, "short", 60)
+    submit(stepping_pool, "endless", 100_000)
+    client = stepping_pool._clients[0]
+    assert client.seen.get(timeout=10)[1] is None
+    drain = threading.Thread(target=stepping_pool.drain, args=(1.5,))
+    drain.start()
+    while not stepping_pool._draining:
+        assert drain.is_alive()
+        time.sleep(0.001)
+    submit(stepping_pool, "new", 1)
+    drain.join(10)
+    assert not drain.is_alive()
+    assert client.finished(3) == {
+        "new": FinishReason.ABORT,
+        "short": FinishReason.LENGTH,
+        "endless": FinishReason.ABORT,
+    }
 
 
 @pytest.fixture
@@ -382,9 +522,9 @@ def test_speculation_keeps_the_model_on_the_step_thread(ft_env):
     assert ft_env()["MODEL_THREAD"] == "0"
 
 
-@pytest.mark.parametrize("engines,cache", [(1, "lru"), (2, "processor_only")])
-def test_image_cache_mode_counts_inproc_engines(monkeypatch, engines, cache):
-    monkeypatch.setenv("VLLM_FT_INPROC_ENGINES", str(engines))
+@pytest.mark.parametrize("inproc,cache", [("0", "lru"), ("1", "processor_only")])
+def test_image_cache_is_not_mirrored_in_one_process(monkeypatch, inproc, cache):
+    monkeypatch.setenv("VLLM_FT_INPROC", inproc)
     monkeypatch.setattr(
         MULTIMODAL_REGISTRY, "supports_multimodal_inputs", lambda config: True
     )
@@ -496,3 +636,183 @@ def test_threaded_output_reports_the_same_as_serial(monkeypatch):
     assert any(experts[0] for *_, experts in outputs)
     for expected, got in zip(serial, threaded, strict=True):
         assert repr(expected) == repr(got)
+
+
+@pytest.mark.parametrize("model_thread", ["0", "1"])
+def test_grammar_mask_survives_the_next_step(monkeypatch, model_thread):
+    monkeypatch.setenv("VLLM_FT_MODEL_THREAD", model_thread)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(distributed_executor_backend=None),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        model_config=SimpleNamespace(skip_tokenizer_init=True),
+        structured_outputs_config=SimpleNamespace(enable_in_reasoning=False),
+        speculative_config=None,
+    )
+    manager = StructuredOutputManager(config)
+    manager.backend = SimpleNamespace(
+        allocate_token_bitmask=lambda n: torch.zeros((n, 2), dtype=torch.int32)
+    )
+
+    def step(value):
+        grammar = SimpleNamespace(
+            fill_bitmask=lambda mask, index: mask[index].fill_(value),
+            is_terminated=lambda: False,
+        )
+        request = SimpleNamespace(
+            structured_output_request=SimpleNamespace(grammar=grammar)
+        )
+        return manager.grammar_bitmask({"r": request}, ["r"], {})
+
+    first = step(1)
+    second = step(2)
+    assert second.tolist() == [[2, 2]]
+    # Stock reads the mask before the next step, so it can share the buffer.
+    assert first.tolist() == ([[1, 1]] if model_thread == "1" else [[2, 2]])
+
+
+def test_every_event_loop_has_its_own_http_session():
+    connection = HTTPConnection()
+
+    async def sessions():
+        first, second = [await connection.get_async_client() for _ in range(2)]
+        await first.close()
+        return first, second
+
+    loops = [asyncio.new_event_loop() for _ in range(2)]
+    pairs = [loop.run_until_complete(sessions()) for loop in loops]
+    assert all(first is second for first, second in pairs)
+    assert pairs[0][0] is not pairs[1][0]
+    for loop in loops:
+        loop.close()
+    asyncio.run(sessions())
+    assert len(connection._async_clients) == 1
+
+
+class ShardClient:
+    """Two engines that answer only what a test puts in their queues."""
+
+    def __init__(self):
+        self.queues = [queue.Queue(), queue.Queue()]
+        self.engine_of = {}
+        self.aborted = []
+
+    def get_request_engine(self, request_id):
+        return self.engine_of.get(request_id)
+
+    def pick_engine(self, request):
+        return len(self.engine_of) % 2
+
+    async def add_request_async(self, request, engine_index=None):
+        self.engine_of[request.request_id] = engine_index
+
+    async def abort_requests_async(self, request_ids):
+        self.aborted += request_ids
+
+    def abort_requests_threadsafe(self, request_ids):
+        self.aborted += request_ids
+
+    def get_output_blocking(self, index, timeout=None):
+        try:
+            return self.queues[index].get(timeout=0.01)
+        except queue.Empty:
+            return None
+
+    def shutdown(self, timeout=None):
+        pass
+
+
+@pytest.fixture
+def sharded_llm():
+    llm = object.__new__(AsyncLLM)
+    llm.engine_core = ShardClient()
+    llm.output_processor = ShardedOutputProcessor(
+        llm.engine_core,
+        word_tokenizer(),
+        log_stats=False,
+        stream_interval=1,
+        tracing_enabled=False,
+        num_shards=2,
+    )
+    llm._ft_sharded, llm.log_requests, llm.output_handler = True, False, None
+    llm.test_loop = asyncio.new_event_loop()
+    yield llm
+    llm.output_processor.shutdown()
+    llm.test_loop.close()
+
+
+async def add_two_answers(llm, request_id, output_kind=RequestOutputKind.DELTA):
+    request = make_request(request_id, 4)
+    request.external_req_id = f"ext-{request_id}"
+    request.sampling_params = SamplingParams(n=2, output_kind=output_kind)
+    collector = RequestOutputCollector(output_kind, request_id)
+    parent = ParentRequest(request)
+    for index in range(2):
+        child = copy(request)
+        child.request_id, child.sampling_params = parent.get_child_info(index)
+        await llm._add_request(child, None, parent, index, collector)
+    return collector
+
+
+@pytest.mark.parametrize("request_id,internal", [("p", True), ("ext-p", False)])
+def test_abort_reaches_all_answers_on_all_engines(sharded_llm, request_id, internal):
+    async def run():
+        await add_two_answers(sharded_llm, "p")
+        await add_two_answers(sharded_llm, "other")
+        assert sharded_llm.engine_core.engine_of["0_p"] == 0
+        assert sharded_llm.engine_core.engine_of["1_p"] == 1
+        await sharded_llm.abort(request_id, internal=internal)
+
+    sharded_llm.test_loop.run_until_complete(run())
+    processor = sharded_llm.output_processor
+    assert sorted(sharded_llm.engine_core.aborted) == ["0_p", "1_p"]
+    left = {r for shard in processor.shards for r in shard.request_states}
+    assert left == {"0_other", "1_other"} == set(processor._req_shard)
+
+
+@pytest.mark.parametrize(
+    "kind", [RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY]
+)
+def test_answers_that_end_together_all_arrive(sharded_llm, monkeypatch, kind):
+    collector = sharded_llm.test_loop.run_until_complete(
+        add_two_answers(sharded_llm, "p", kind)
+    )
+    queued = []
+    put = RequestOutputCollector.put
+
+    def slow_first_put(self, output):
+        if output.outputs[0].index == 0 and not output.finished:
+            time.sleep(0.2)  # the other thread finishes the request meanwhile
+        queued.append((output.finished, [o.finish_reason for o in output.outputs]))
+        put(self, output)
+
+    monkeypatch.setattr(RequestOutputCollector, "put", slow_first_put)
+    sharded_llm.output_processor.start()
+    for index in range(2):
+        last = EngineCoreOutput(f"{index}_p", [5], finish_reason=FinishReason.LENGTH)
+        sharded_llm.engine_core.queues[index].put(EngineCoreOutputs(outputs=[last]))
+        time.sleep(0.05)
+    deadline = time.monotonic() + 5
+    while sharded_llm.output_processor.has_unfinished_requests():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    if kind == RequestOutputKind.DELTA:
+        assert queued == [(False, ["length"]), (True, ["length"])]
+    else:
+        assert queued == [(True, ["length", "length"])]
+    assert collector.get_nowait().finished
+    assert not sharded_llm.output_processor.parent_requests
+
+
+def test_output_threads_deliver_what_is_queued_before_they_stop(sharded_llm):
+    sharded_llm.test_loop.run_until_complete(add_two_answers(sharded_llm, "p"))
+    processor = sharded_llm.output_processor
+    for index in range(2):
+        for token in range(200):
+            reason = FinishReason.LENGTH if token == 199 else None
+            output = EngineCoreOutput(f"{index}_p", [5], finish_reason=reason)
+            batch = EngineCoreOutputs(outputs=[output])
+            sharded_llm.engine_core.queues[index].put(batch)
+    errors = []
+    processor.start(error_cb=errors.append)
+    processor.shutdown()
+    assert not errors and not processor.has_unfinished_requests()

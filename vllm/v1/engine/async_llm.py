@@ -427,6 +427,12 @@ class AsyncLLM(EngineClient):
         """Shutdown, cleaning up the background proc and IPC."""
         shutdown_prometheus()
 
+        if drain := getattr(getattr(self, "engine_core", None), "drain", None):
+            # In-process engines: requests have to end before the threads that
+            # carry their outputs do.
+            drain(timeout)
+            self._wait_for_last_outputs()
+
         if getattr(self, "_ft_sharded", False):
             self.output_processor.shutdown()
 
@@ -439,6 +445,21 @@ class AsyncLLM(EngineClient):
         handler = getattr(self, "output_handler", None)
         if handler is not None:
             cancel_task_threadsafe(handler)
+
+    def _wait_for_last_outputs(self, timeout: float = 5.0) -> None:
+        handler = getattr(self, "output_handler", None)
+        if handler is None:
+            return
+        try:
+            if asyncio.get_running_loop() is handler.get_loop():
+                return  # called on the loop that would have to deliver them
+        except RuntimeError:
+            pass
+        deadline = time.monotonic() + timeout
+        while self.output_processor.has_unfinished_requests():
+            if handler.done() or time.monotonic() > deadline:
+                return
+            time.sleep(0.01)
 
     async def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         if not hasattr(self, "_supported_tasks"):
@@ -557,8 +578,9 @@ class AsyncLLM(EngineClient):
 
         # Fan out child requests (for n>1).
         parent_request = ParentRequest(request)
-        for idx in range(parent_params.n):
-            request_id, child_params = parent_request.get_child_info(idx)
+        # All children are known before the first one can finish.
+        children = [parent_request.get_child_info(i) for i in range(parent_params.n)]
+        for idx, (request_id, child_params) in enumerate(children):
             child_request = request if idx == parent_params.n - 1 else copy(request)
             child_request.request_id = request_id
             child_request.sampling_params = child_params
