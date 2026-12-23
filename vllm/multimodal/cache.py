@@ -4,6 +4,7 @@ import operator
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from multiprocessing.synchronize import Lock as LockType
 from typing import TYPE_CHECKING, Generic, TypeAlias, TypeVar, cast
 
@@ -263,6 +264,13 @@ class BaseMultiModalProcessorCache(
     BaseMultiModalCache[MultiModalProcessorCacheInItem, MultiModalProcessorCacheOutItem]
 ):
     """The required interface for caches on P0."""
+
+    lock: AbstractContextManager = nullcontext()
+    """Held from finding an item in the cache until it is taken out."""
+
+    def peek_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
+        """The cached item, if other threads can evict it before it is used."""
+        return None
 
     @abstractmethod
     def is_cached_item(self, mm_hash: str) -> bool:

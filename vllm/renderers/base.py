@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -29,6 +30,12 @@ from vllm.inputs import (
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY as mm_registry
 from vllm.multimodal.cache import BaseMultiModalProcessorCache
+from vllm.multimodal.ft_shared import (
+    get_mm_executor,
+    needs_warmup,
+    prepare_threads,
+    share_processor,
+)
 from vllm.multimodal.parse import (
     MultiModalDataItems,
     MultiModalUUIDItems,
@@ -100,23 +107,34 @@ class BaseRenderer(ABC, Generic[_T]):
         self.mm_processor: BaseMultiModalProcessor | None = None
         self._readonly_mm_processor: BaseMultiModalProcessor | None = None
         self._mm_cache_stats: MultiModalCacheStats | None = None
+        self._mm_cache_stats_lock = threading.Lock()
         self._clear_mm_cache_async = make_async(
             self.clear_mm_cache, executor=self._executor
         )
+        # Threads of one process prepare inputs for each other's API servers.
+        shared_mm_executor = get_mm_executor()
         self._process_multimodal_async = make_async(
-            self._process_multimodal, executor=self._mm_executor
+            self._process_multimodal,
+            executor=shared_mm_executor or self._mm_executor,
         )
         if mm_registry.supports_multimodal_inputs(config.model_config):
-            mm_processor_cache = mm_registry.processor_cache_from_config(config)
 
-            with set_default_torch_num_threads():
-                self.mm_processor = mm_registry.create_processor(
-                    config.model_config,
-                    tokenizer=self.tokenizer,
-                    cache=mm_processor_cache,
+            def create_processor(tokenizer, cache):
+                with set_default_torch_num_threads():
+                    return mm_registry.create_processor(
+                        config.model_config, tokenizer=tokenizer, cache=cache
+                    )
+
+            if shared_mm_executor is not None:
+                self.mm_processor = share_processor(
+                    config.model_config, self.tokenizer, create_processor
+                )
+            else:
+                self.mm_processor = create_processor(
+                    self.tokenizer, mm_registry.processor_cache_from_config(config)
                 )
 
-            if mm_processor_cache:
+            if self.mm_processor.cache:
                 self._mm_cache_stats = MultiModalCacheStats()
 
             # A second processor with its own processor-only cache.
@@ -124,11 +142,16 @@ class BaseRenderer(ABC, Generic[_T]):
             # requests don't pollute the sender cache.
             ro_cache = mm_registry.processor_only_cache_from_config(config)
             if ro_cache is not None:
-                with set_default_torch_num_threads():
-                    self._readonly_mm_processor = mm_registry.create_processor(
+                if shared_mm_executor is not None:
+                    self._readonly_mm_processor = share_processor(
                         config.model_config,
-                        tokenizer=self.tokenizer,
-                        cache=ro_cache,
+                        self.tokenizer,
+                        create_processor,
+                        readonly=True,
+                    )
+                else:
+                    self._readonly_mm_processor = create_processor(
+                        self.tokenizer, ro_cache
                     )
 
             # This is used to generate internal request ID for MM processing
@@ -167,21 +190,23 @@ class BaseRenderer(ABC, Generic[_T]):
         return self.mm_processor.cache
 
     def stat_mm_cache(self) -> MultiModalCacheStats | None:
-        mm_cache_stats = self._mm_cache_stats
-        if mm_cache_stats is None:
-            return None
+        with self._mm_cache_stats_lock:
+            mm_cache_stats = self._mm_cache_stats
+            if mm_cache_stats is None:
+                return None
 
-        self._mm_cache_stats = MultiModalCacheStats()
+            self._mm_cache_stats = MultiModalCacheStats()
 
         return mm_cache_stats
 
     def update_mm_cache_stats(self) -> None:
         mm_processor_cache = self.mm_processor_cache
-        mm_cache_stats = self._mm_cache_stats
 
-        if mm_processor_cache and mm_cache_stats:
-            delta = mm_processor_cache.make_stats(delta=True)
-            mm_cache_stats.record(delta.total, delta.hits)
+        with self._mm_cache_stats_lock:
+            mm_cache_stats = self._mm_cache_stats
+            if mm_processor_cache and mm_cache_stats:
+                delta = mm_processor_cache.make_stats(delta=True)
+                mm_cache_stats.record(delta.total, delta.hits)
 
     def clear_mm_cache(self) -> None:
         mm_processor_cache = self.mm_processor_cache
@@ -247,19 +272,20 @@ class BaseRenderer(ABC, Generic[_T]):
         except Exception:
             logger.warning("Chat template warmup failed", exc_info=True)
 
-        if self.mm_processor:
+        if needs_warmup(self.mm_processor):
             try:
                 logger.debug("Warming up multi-modal processing...")
                 self._warmup_mm_processor(
                     self.mm_processor,
                     log_prefix="Multi-modal",
                 )
+                prepare_threads(self.mm_processor)
             except Exception:
                 logger.warning("Multi-modal warmup failed")
             finally:
                 self.clear_mm_cache()
 
-        if self._readonly_mm_processor is not None:
+        if needs_warmup(self._readonly_mm_processor):
             try:
                 logger.debug("Warming up readonly multi-modal processing...")
                 self._warmup_mm_processor(

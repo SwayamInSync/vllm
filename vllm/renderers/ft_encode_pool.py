@@ -15,11 +15,11 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from vllm.tokenizers import TokenizerLike
+from vllm.utils.ft_threads import run_on_each_thread
 
 
 class EncodePool:
     def __init__(self, threads: int) -> None:
-        self.threads = threads
         self._pool = ThreadPoolExecutor(threads, thread_name_prefix="ft-encode")
         self._tokenizers: dict[Hashable, TokenizerLike] = {}
         self._lock = threading.Lock()
@@ -29,19 +29,11 @@ class EncodePool:
 
         Each thread keeps a copy of it, so one per API server would multiply them.
         """
-        # The lock keeps two sets of waiting jobs from holding threads in turn.
         with self._lock:
             if (shared := self._tokenizers.get(key)) is not None:
                 return shared
             self._tokenizers[key] = tokenizer
-            barrier = threading.Barrier(self.threads)
-
-            def copy_tokenizer() -> None:
-                barrier.wait()
-                tokenizer("")
-
-            for _ in range(self.threads):
-                self._pool.submit(copy_tokenizer)
+            run_on_each_thread(self._pool, lambda: tokenizer(""))
         return tokenizer
 
     async def encode(
