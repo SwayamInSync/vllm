@@ -37,54 +37,34 @@ class TopKTopPSampler(nn.Module):
             and current_platform.is_cuda()
         ):
             if envs.VLLM_USE_FLASHINFER_SAMPLER:
-                try:
-                    from vllm.v1.attention.backends.flashinfer import (
-                        FlashInferBackend,
+                from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+                capability = current_platform.get_device_capability()
+                assert capability is not None
+                if FlashInferBackend.supports_compute_capability(capability):
+                    logger.info_once(
+                        "Using FlashInfer for top-p & top-k sampling.",
+                        scope="global",
                     )
-                except ImportError:
-                    if envs.is_set("VLLM_USE_FLASHINFER_SAMPLER"):
-                        # User explicitly opted in but flashinfer isn't installed.
-                        raise RuntimeError(
-                            "VLLM_USE_FLASHINFER_SAMPLER=1 was set but the "
-                            "'flashinfer' package is not installed; install it "
-                            "or unset VLLM_USE_FLASHINFER_SAMPLER."
-                        ) from None
-                    # Default-on path; flashinfer isn't installed →
+                    self.forward = self.forward_cuda
+                elif envs.is_set("VLLM_USE_FLASHINFER_SAMPLER"):
+                    # User explicitly opted in but the GPU can't run FlashInfer.
+                    capability_str = capability.as_version_str()
+                    raise RuntimeError(
+                        "FlashInfer does not support compute capability "
+                        f"{capability_str}, unset VLLM_USE_FLASHINFER_SAMPLER=1."
+                    )
+                else:
+                    # Default-on path; hardware can't run FlashInfer →
                     # quietly fall back to the PyTorch-native sampler
-                    # instead of failing engine startup.
+                    # instead of failing server startup.
                     logger.warning_once(
-                        "FlashInfer is not installed; falling back to the "
-                        "PyTorch-native top-p/top-k sampler. Set "
-                        "VLLM_USE_FLASHINFER_SAMPLER=0 to silence."
+                        "FlashInfer top-p/top-k sampling not supported on "
+                        "compute capability %s; falling back to PyTorch-native "
+                        "sampler. Set VLLM_USE_FLASHINFER_SAMPLER=0 to silence.",
+                        capability.as_version_str(),
                     )
                     self.forward = self.forward_native
-                else:
-                    capability = current_platform.get_device_capability()
-                    assert capability is not None
-                    if FlashInferBackend.supports_compute_capability(capability):
-                        logger.info_once(
-                            "Using FlashInfer for top-p & top-k sampling.",
-                            scope="global",
-                        )
-                        self.forward = self.forward_cuda
-                    elif envs.is_set("VLLM_USE_FLASHINFER_SAMPLER"):
-                        # User explicitly opted in but the GPU can't run FlashInfer.
-                        capability_str = capability.as_version_str()
-                        raise RuntimeError(
-                            "FlashInfer does not support compute capability "
-                            f"{capability_str}, unset VLLM_USE_FLASHINFER_SAMPLER=1."
-                        )
-                    else:
-                        # Default-on path; hardware can't run FlashInfer →
-                        # quietly fall back to the PyTorch-native sampler
-                        # instead of failing server startup.
-                        logger.warning_once(
-                            "FlashInfer top-p/top-k sampling not supported on "
-                            "compute capability %s; falling back to PyTorch-native "
-                            "sampler. Set VLLM_USE_FLASHINFER_SAMPLER=0 to silence.",
-                            capability.as_version_str(),
-                        )
-                        self.forward = self.forward_native
             else:
                 # User explicitly set VLLM_USE_FLASHINFER_SAMPLER=0.
                 logger.info_once(
