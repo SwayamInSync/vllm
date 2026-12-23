@@ -532,11 +532,13 @@ class OutputProcessor:
         # When VLLM_FT_THREADED_OUTPUT=1, fan that work across a thread pool so
         # the single frontend thread stops being the bottleneck at large batch /
         # multi-engine aggregate load. No-op (falls back to the serial path) for
-        # small batches or when the flag is unset. This is a research toggle for
-        # the free-threading investigation; on a GIL build it will not scale and
-        # should be left off.
+        # small batches or when the flag is unset. ft_config turns it on when there
+        # is one API thread. On a GIL build it will not scale and should be left
+        # off.
         self._ft_pool: ThreadPoolExecutor | None = None
-        self._ft_min_batch = int(os.environ.get("VLLM_FT_OUTPUT_MIN_BATCH", "16") or "16")
+        self._ft_min_batch = int(
+            os.environ.get("VLLM_FT_OUTPUT_MIN_BATCH", "16") or "16"
+        )
         if os.environ.get("VLLM_FT_THREADED_OUTPUT", "0") == "1":
             workers = int(os.environ.get("VLLM_FT_OUTPUT_THREADS", "0") or "0")
             if workers <= 0:
@@ -783,6 +785,7 @@ class OutputProcessor:
         stop_reason = engine_core_output.stop_reason
         assert req_state.detokenizer is not None
         assert req_state.logprobs_processor is not None
+        self._store_request_metadata(engine_core_output, req_state)
         # 2) Detokenize + stop-string check.
         stop_string = req_state.detokenizer.update(
             new_token_ids, finish_reason == FinishReason.STOP
@@ -801,6 +804,21 @@ class OutputProcessor:
             engine_core_output.kv_transfer_params,
         )
         return finish_reason, stop_reason, request_output
+
+    @staticmethod
+    def _store_request_metadata(
+        engine_core_output: EngineCoreOutput, req_state: "RequestState"
+    ) -> None:
+        """Store what the RequestOutput reports, before it is built.
+
+        ``is_prefilling`` is left alone: the serial stats update still needs it.
+        """
+        if engine_core_output.routed_experts is not None:
+            req_state.routed_experts_chunks.append(engine_core_output.routed_experts)
+        if req_state.is_prefilling and engine_core_output.prefill_stats is not None:
+            req_state.num_cached_tokens = (
+                engine_core_output.prefill_stats.num_cached_tokens
+            )
 
     def _process_outputs_threaded(
         self,
@@ -871,18 +889,6 @@ class OutputProcessor:
             new_token_ids = engine_core_output.new_token_ids
             pooling_output = engine_core_output.pooling_output
             kv_transfer_params = engine_core_output.kv_transfer_params
-            if engine_core_output.routed_experts is not None:
-                req_state.routed_experts_chunks.append(
-                    engine_core_output.routed_experts
-                )
-
-            if req_state.is_prefilling:
-                if engine_core_output.prefill_stats is not None:
-                    req_state.num_cached_tokens = (
-                        engine_core_output.prefill_stats.num_cached_tokens
-                    )
-                req_state.is_prefilling = False
-
             pc = precomputed[i]
             if pc is not None:
                 # Reuse the parallel-computed detok/logprobs/output.
@@ -890,6 +896,7 @@ class OutputProcessor:
             else:
                 # Fallback: full per-request work serially (pooling / parallel
                 # sampling), identical to the serial loop.
+                self._store_request_metadata(engine_core_output, req_state)
                 finish_reason = engine_core_output.finish_reason
                 stop_reason = engine_core_output.stop_reason
                 if pooling_output is None:
@@ -911,6 +918,7 @@ class OutputProcessor:
                     stop_reason,
                     kv_transfer_params,
                 )
+            req_state.is_prefilling = False
 
             if request_output is not None:
                 if req_state.streaming_input:
