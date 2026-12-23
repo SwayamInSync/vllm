@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
 from copy import copy
 from typing import cast
 
@@ -40,6 +41,9 @@ class ParentRequest:
         self.external_req_id = request.external_req_id
         self.sampling_params = sampling_params
 
+        # Children on several in-process engines finish on several threads. Held
+        # while an output is built and queued, so the last one is queued last.
+        self.lock = threading.Lock()
         self.child_requests = set()
         self.output_aggregator = (
             [cast(CompletionOutput, None)] * sampling_params.n

@@ -34,6 +34,7 @@ from vllm.v1.engine.output_processor import (
     OutputProcessor,
     enable_threadsafe_collector,
 )
+from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
@@ -67,6 +68,10 @@ class ShardedOutputProcessor:
             )
             for _ in range(num_shards)
         ]
+        # Children of one request can be on several shards.
+        self.parent_requests: dict[str, ParentRequest] = {}
+        for shard in self.shards:
+            shard.parent_requests = self.parent_requests
         self._shard_locks = [threading.Lock() for _ in range(num_shards)]
         # request_id -> shard/engine index (for abort routing + cleanup).
         self._req_shard: dict[str, int] = {}
@@ -97,17 +102,25 @@ class ShardedOutputProcessor:
     def abort_requests(self, request_ids, internal: bool = False) -> list[str]:
         # Group by owning shard, abort in each, merge the engine-abort ids.
         by_shard: dict[int, list[str]] = {}
-        with self._lock:
+        if internal:
+            ids = []
             for rid in request_ids:
-                idx = self._req_shard.get(rid)
-                if idx is not None:
-                    by_shard.setdefault(idx, []).append(rid)
+                parent = self.parent_requests.pop(rid, None)
+                ids.extend([rid] if parent is None else list(parent.child_requests))
+            with self._lock:
+                for rid in ids:
+                    idx = self._req_shard.get(rid)
+                    if idx is not None:
+                        by_shard.setdefault(idx, []).append(rid)
+        else:
+            # Every shard maps the external ids of its own requests.
+            by_shard = {idx: list(request_ids) for idx in range(self._num_shards)}
         merged: list[str] = []
         for idx, ids in by_shard.items():
             with self._shard_locks[idx]:
                 merged.extend(self.shards[idx].abort_requests(ids, internal))
         with self._lock:
-            for request_id in request_ids:
+            for request_id in merged:
                 self._req_shard.pop(request_id, None)
         return merged
 
@@ -164,9 +177,11 @@ class ShardedOutputProcessor:
         shard = self.shards[i]
         client = self._client
         try:
-            while not self._closed:
+            while True:
                 eco = client.get_output_blocking(i, timeout=0.5)
                 if eco is None:
+                    if self._closed:
+                        return
                     continue
                 num = len(eco.outputs)
                 iteration_stats = (

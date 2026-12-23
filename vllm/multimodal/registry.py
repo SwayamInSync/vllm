@@ -280,12 +280,12 @@ class MultiModalRegistry:
             return None
 
         # Check if IPC caching is supported.
-        # In-process engines are not counted in data_parallel_size.
+        # In-process engines get the data by reference, so there is nothing to save
+        # and a mirrored cache could only go out of step.
         parallel_config = vllm_config.parallel_config
-        num_inproc_engines = int(os.environ.get("VLLM_FT_INPROC_ENGINES") or 1)
         is_ipc_supported = (
-            parallel_config._api_process_count == 1
-            and num_inproc_engines == 1
+            os.environ.get("VLLM_FT_INPROC", "0") != "1"
+            and parallel_config._api_process_count == 1
             and (
                 parallel_config.data_parallel_size == 1
                 or parallel_config.data_parallel_external_lb

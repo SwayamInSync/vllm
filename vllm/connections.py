@@ -3,6 +3,7 @@
 
 import asyncio
 import functools
+import threading
 import time
 from collections.abc import Callable, Coroutine, Mapping, MutableMapping
 from pathlib import Path
@@ -206,7 +207,8 @@ class HTTPConnection:
         self.reuse_client = reuse_client
 
         self._sync_client: requests.Session | None = None
-        self._async_client: aiohttp.ClientSession | None = None
+        self._async_clients: dict[asyncio.AbstractEventLoop, aiohttp.ClientSession] = {}
+        self._async_clients_lock = threading.Lock()
 
     def get_sync_client(self) -> requests.Session:
         if self._sync_client is None or not self.reuse_client:
@@ -217,10 +219,20 @@ class HTTPConnection:
     # NOTE: We intentionally use an async function even though it is not
     # required, so that the client is only accessible inside async event loop
     async def get_async_client(self) -> aiohttp.ClientSession:
-        if self._async_client is None or not self.reuse_client:
-            self._async_client = aiohttp.ClientSession(trust_env=True)
+        if not self.reuse_client:
+            return aiohttp.ClientSession(trust_env=True)
 
-        return self._async_client
+        # A session only works on the event loop that created it, and
+        # free-threaded serving runs one loop per API thread.
+        loop = asyncio.get_running_loop()
+        with self._async_clients_lock:
+            client = self._async_clients.get(loop)
+            if client is None:
+                for old in [x for x in self._async_clients if x.is_closed()]:
+                    del self._async_clients[old]
+                client = aiohttp.ClientSession(trust_env=True)
+                self._async_clients[loop] = client
+        return client
 
     def _validate_http_url(self, url: str):
         parsed_url = parse_url(url)

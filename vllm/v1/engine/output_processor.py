@@ -262,6 +262,7 @@ class RequestState:
         self.temperature = temperature
         self.is_prefilling = True
         self.queue = queue
+        self.is_queued_child = parent_req is not None and queue is not None
         self.num_cached_tokens = 0
 
         self.stats = RequestStateStats(arrival_time=arrival_time) if log_stats else None
@@ -600,7 +601,11 @@ class OutputProcessor:
                 self.lora_states.request_finished(request_id, req_state.lora_name)
                 request_ids_to_abort.append(request_id)
                 # Produce final abort output.
-                if req_state.queue is not None and (
+                if req_state.is_queued_child:
+                    self._queue_child_output(
+                        req_state, [], None, FinishReason.ABORT, None
+                    )
+                elif req_state.queue is not None and (
                     request_output := req_state.make_request_output(
                         new_token_ids=[],
                         # Set pooling_output is not None to
@@ -622,6 +627,20 @@ class OutputProcessor:
                     request_ids_to_abort.extend(child_reqs)
                 self.parent_requests.pop(request_id, None)
         return request_ids_to_abort
+
+    @staticmethod
+    def _queue_child_output(req_state: RequestState, *args: Any) -> None:
+        """Build and queue a parallel sampling output in one step.
+
+        Its siblings may be on another engine's output thread. Whichever finishes
+        last reports the whole request as finished, so it must be queued last.
+        """
+        assert req_state.parent_req is not None and req_state.queue is not None
+        with req_state.parent_req.lock:
+            if request_output := req_state.make_request_output(*args):
+                if req_state.streaming_input:
+                    request_output.finished = False
+                req_state.queue.put(request_output)
 
     def add_request(
         self,
@@ -742,10 +761,7 @@ class OutputProcessor:
                 )
                 span.add_arg(
                     "output_token_counts",
-                    [
-                        len(output.new_token_ids)
-                        for output in engine_core_outputs
-                    ],
+                    [len(output.new_token_ids) for output in engine_core_outputs],
                 )
             return result
 
@@ -841,8 +857,7 @@ class OutputProcessor:
             self.request_states.get(eco.request_id) for eco in engine_core_outputs
         ]
         simple = [
-            self._ft_simple(rs, eco)
-            for rs, eco in zip(req_states, engine_core_outputs)
+            self._ft_simple(rs, eco) for rs, eco in zip(req_states, engine_core_outputs)
         ]
 
         def worker(lo: int, hi: int):
@@ -852,9 +867,7 @@ class OutputProcessor:
             for i in range(lo, hi):
                 if simple[i]:
                     out.append(
-                        self._process_one_cpu(
-                            engine_core_outputs[i], req_states[i]
-                        )
+                        self._process_one_cpu(engine_core_outputs[i], req_states[i])
                     )
                 else:
                     out.append(None)
@@ -908,16 +921,19 @@ class OutputProcessor:
                     if stop_string:
                         finish_reason = FinishReason.STOP
                         stop_reason = stop_string
-                    req_state.logprobs_processor.update_from_output(
-                        engine_core_output
-                    )
-                request_output = req_state.make_request_output(
+                    req_state.logprobs_processor.update_from_output(engine_core_output)
+                output_args = (
                     new_token_ids,
                     pooling_output,
                     finish_reason,
                     stop_reason,
                     kv_transfer_params,
                 )
+                request_output = None
+                if req_state.is_queued_child:
+                    self._queue_child_output(req_state, *output_args)
+                else:
+                    request_output = req_state.make_request_output(*output_args)
             req_state.is_prefilling = False
 
             if request_output is not None:
@@ -945,9 +961,7 @@ class OutputProcessor:
                         req_state, finish_reason, iteration_stats
                     )
                     if self.tracing_enabled:
-                        self.do_tracing(
-                            engine_core_output, req_state, iteration_stats
-                        )
+                        self.do_tracing(engine_core_output, req_state, iteration_stats)
 
         return OutputProcessorOutput(
             request_outputs=request_outputs,
@@ -1044,22 +1058,25 @@ class OutputProcessor:
                     trace_output_stages,
                     "Frontend process logprobs",
                 ):
-                    req_state.logprobs_processor.update_from_output(
-                        engine_core_output
-                    )
+                    req_state.logprobs_processor.update_from_output(engine_core_output)
 
             # 4) Create and handle RequestOutput objects.
             with _output_stage_span(
                 trace_output_stages,
                 "Frontend build RequestOutput",
             ):
-                request_output = req_state.make_request_output(
+                output_args = (
                     new_token_ids,
                     pooling_output,
                     finish_reason,
                     stop_reason,
                     kv_transfer_params,
                 )
+                request_output = None
+                if req_state.is_queued_child:
+                    self._queue_child_output(req_state, *output_args)
+                else:
+                    request_output = req_state.make_request_output(*output_args)
             if request_output:
                 if req_state.streaming_input:
                     request_output.finished = False
@@ -1187,7 +1204,16 @@ class OutputProcessor:
                 req_state.logprobs_processor.update_from_output(engine_core_output)
 
             # 4) Create and handle RequestOutput objects.
-            if request_output := req_state.make_request_output(
+            if req_state.is_queued_child:
+                self._queue_child_output(
+                    req_state,
+                    new_token_ids,
+                    pooling_output,
+                    finish_reason,
+                    stop_reason,
+                    kv_transfer_params,
+                )
+            elif request_output := req_state.make_request_output(
                 new_token_ids,
                 pooling_output,
                 finish_reason,
