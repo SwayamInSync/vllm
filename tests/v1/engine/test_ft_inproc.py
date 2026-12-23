@@ -7,20 +7,29 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from copy import copy
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
 
 from vllm import ft_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine import async_inproc_client as aic
 from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.engine.output_processor import OutputProcessor
+from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.executor.uniproc_executor import ModelThread
+from vllm.v1.metrics.stats import IterationStats, PrefillStats
+from vllm.v1.outputs import LogprobsLists
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 from vllm.v1.request import Request
 from vllm.v1.worker.gpu import cudagraph_utils as gu
@@ -286,6 +295,8 @@ FT_NAMES = [
     "INPROC_ENGINES",
     "API_THREADS",
     "FRONTEND_SHARDS",
+    "THREADED_OUTPUT",
+    "OUTPUT_THREADS",
     "TOKENIZER_THREADLOCAL",
     "IMMORTALIZE",
     "MODEL_THREAD",
@@ -307,21 +318,24 @@ def serve_args(**kwargs):
 
 
 @pytest.mark.parametrize(
-    "args, engines, threads, shards",
+    "args, engines, threads, shards, pool",
     [
-        (dict(), "1", "1", "0"),
-        (dict(api_server_count=4), "1", "4", "0"),
-        (dict(data_parallel_size=2), "2", "2", "2"),
-        (dict(data_parallel_size=2, api_server_count=8), "2", "8", "2"),
+        (dict(), "1", "1", "0", "1"),
+        (dict(api_server_count=4), "1", "4", "0", "0"),
+        (dict(data_parallel_size=2), "2", "2", "2", "0"),
+        (dict(data_parallel_size=2, api_server_count=1), "2", "1", "2", "1"),
+        (dict(data_parallel_size=2, api_server_count=8), "2", "8", "2", "0"),
     ],
 )
-def test_defaults_turn_everything_on(ft_env, args, engines, threads, shards):
+def test_defaults_turn_everything_on(ft_env, args, engines, threads, shards, pool):
     args = serve_args(**args)
     ft_config.configure_serving(args)
     env = ft_env()
     assert (env["INPROC_ENGINES"], env["API_THREADS"]) == (engines, threads)
     assert env["FRONTEND_SHARDS"] == shards
-    for name in FT_NAMES[4:] + ["INPROC"]:
+    assert env["THREADED_OUTPUT"] == pool
+    assert 1 <= int(env["OUTPUT_THREADS"]) <= 8
+    for name in FT_NAMES[6:] + ["INPROC"]:
         assert env[name] == "1", name
     assert (args.data_parallel_size, args.api_server_count) == (1, 1)
 
@@ -383,3 +397,102 @@ def test_image_cache_mode_counts_inproc_engines(monkeypatch, engines, cache):
         parallel_config=parallel,
     )
     assert MULTIMODAL_REGISTRY._get_cache_type(config) == cache
+
+
+def word_tokenizer():
+    vocab = {f"w{i}": i for i in range(50)}
+    return PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="w0"))
+    )
+
+
+def run_output_batches(monkeypatch, threaded):
+    """Forty mixed requests over five steps; everything the processor reports."""
+    monkeypatch.setenv("VLLM_FT_THREADED_OUTPUT", "1" if threaded else "0")
+    monkeypatch.setenv("VLLM_FT_OUTPUT_THREADS", "4")
+    monkeypatch.setenv("VLLM_FT_OUTPUT_MIN_BATCH", "2")
+    processor = OutputProcessor(word_tokenizer(), log_stats=True)
+    delta, final = RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY
+    steps, with_logprobs, with_stop = {}, set(), set()
+    for i in range(40):
+        params = [
+            SamplingParams(max_tokens=5, output_kind=delta),
+            SamplingParams(max_tokens=5, output_kind=delta, logprobs=2),
+            SamplingParams(max_tokens=1, output_kind=final),
+            SamplingParams(max_tokens=5, output_kind=delta, stop=["w7"]),
+            SamplingParams(max_tokens=5, output_kind=delta, n=2, seed=0),
+        ][i % 5]
+        request = make_request(f"r{i}", 8)
+        request.external_req_id = f"ext-{i}"
+        request.sampling_params = params
+        parent = ParentRequest(request) if params.n > 1 else None
+        for index in range(params.n):
+            child = request
+            if parent is not None:
+                child = copy(request)
+                child.request_id, child.sampling_params = parent.get_child_info(index)
+            processor.add_request(child, None, parent, index)
+            steps[child.request_id] = params.max_tokens
+            if params.logprobs:
+                with_logprobs.add(child.request_id)
+            if params.stop:
+                with_stop.add(child.request_id)
+
+    seen = []
+    for step in range(5):
+        batch = []
+        for k, (request_id, length) in enumerate(steps.items()):
+            if request_id not in processor.request_states:
+                continue
+            stop_here = request_id in with_stop and step == 2
+            token = 7 if stop_here else (3 * k + 2 * step) % 50
+            logprobs = LogprobsLists(
+                np.array([[token, token, 1, 2]]),
+                np.array([[-0.5, -0.5, -1.0, -2.0]]),
+                np.array([1]),
+            )
+            batch.append(
+                EngineCoreOutput(
+                    request_id=request_id,
+                    new_token_ids=[token],
+                    new_logprobs=logprobs if request_id in with_logprobs else None,
+                    finish_reason=FinishReason.LENGTH if step + 1 == length else None,
+                    prefill_stats=PrefillStats(num_cached_tokens=k + 1)
+                    if step == 0
+                    else None,
+                    routed_experts=np.full((1, 2, 1), k * 10 + step),
+                )
+            )
+        stats = IterationStats()
+        result = processor.process_outputs(batch, 1.0, stats)
+        for output in result.request_outputs:
+            experts = [o.routed_experts for o in output.outputs]
+            seen.append(
+                (
+                    output.request_id,
+                    output.finished,
+                    output.num_cached_tokens,
+                    [
+                        (o.index, o.text, o.token_ids, o.logprobs)
+                        for o in output.outputs
+                    ],
+                    [(o.finish_reason, o.stop_reason) for o in output.outputs],
+                    [None if e is None else e.tolist() for e in experts],
+                )
+            )
+        seen.append((result.reqs_to_abort, sorted(processor.request_states)))
+        seen.append((stats.num_generation_tokens, len(stats.finished_requests)))
+        seen.append((len(stats.time_to_first_tokens_iter), stats.prompt_token_stats))
+    return seen
+
+
+def test_threaded_output_reports_the_same_as_serial(monkeypatch):
+    serial = run_output_batches(monkeypatch, threaded=False)
+    threaded = run_output_batches(monkeypatch, threaded=True)
+    outputs = [x for x in serial if len(x) == 6]
+    assert any(cached for _, _, cached, *_ in outputs)
+    assert any(completions[0][3] for *_, completions, _, _ in outputs)
+    assert any(reasons[0][1] == "w7" for *_, reasons, _ in outputs)
+    assert any(experts[0] for *_, experts in outputs)
+    for expected, got in zip(serial, threaded, strict=True):
+        assert repr(expected) == repr(got)
