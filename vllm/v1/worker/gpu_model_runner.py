@@ -6313,11 +6313,13 @@ class GPUModelRunner(
         # (each pinned to its own cuda:i) in ONE process. CUDA-graph capture
         # bookkeeping (_all_instances / clear_all_graphs) is process-global and
         # single-engine-assumed, so building engine i would clear the graphs
-        # engine <i already captured. Scope the bookkeeping to THIS engine's
-        # device. Gated; default None keeps stock process-wide behavior.
+        # engine <i already captured. Such engines have an indexed device in
+        # their config; scope the bookkeeping to it. Stock configs carry no
+        # index and keep the process-wide behavior.
+        config_device = self.vllm_config.device_config.device
         _ft_cg_dev = (
-            self.device
-            if os.environ.get("VLLM_FT_PERDEVICE_CUDAGRAPH") == "1"
+            config_device
+            if config_device is not None and config_device.index is not None
             else None
         )
 
