@@ -108,8 +108,6 @@ def run_ft_threaded_api_server(args, **uvicorn_kwargs) -> None:
         raise ValueError("threaded frontend launcher requires at least two threads")
     if os.getenv("VLLM_FT_INPROC", "0") != "1":
         raise ValueError("VLLM_FT_API_THREADS requires VLLM_FT_INPROC=1")
-    if int(os.getenv("VLLM_FT_INPROC_ENGINES", "1") or "1") != 2:
-        raise ValueError("threaded frontend research mode requires exactly two engines")
     if not args.disable_log_stats:
         raise ValueError("threaded frontend research mode requires --disable-log-stats")
     if getattr(args, "enable_server_load_tracking", False):
