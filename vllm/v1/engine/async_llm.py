@@ -253,6 +253,7 @@ class AsyncLLM(EngineClient):
                 client_count=client_count,
                 client_index=client_index,
             )
+            self.input_processor.num_inproc_engines = self.engine_core.num_engines
         else:
             self.engine_core = EngineCoreClient.make_async_mp_client(
                 vllm_config=vllm_config,

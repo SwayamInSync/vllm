@@ -57,6 +57,7 @@ from vllm.logger import init_logger
 from vllm.profiler.ipc_trace import trace_span
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 
 logger = init_logger(__name__)
 
@@ -321,6 +322,16 @@ class _InprocEnginePool:
             elif kind is None:
                 return
 
+    def _select_engine_locked(self, request) -> _Engine:
+        # The request's own choice wins, as in DPLBAsyncMPClient.
+        if (index := request.data_parallel_rank) is None:
+            index = get_late_interaction_engine_index(
+                request.pooling_params, len(self._engines)
+            )
+        if index is not None:
+            return self._engines[index]
+        return min(self._engines, key=lambda item: item.inflight)
+
     def _dispatch_outputs(
         self,
         eng: _Engine,
@@ -419,7 +430,7 @@ class _InprocEnginePool:
                 eng = (
                     self._engines[engine_index]
                     if engine_index is not None
-                    else min(self._engines, key=lambda item: item.inflight)
+                    else self._select_engine_locked(request)
                 )
                 eng.inflight += 1
                 self._req_engine[request_id] = eng.index
@@ -439,9 +450,9 @@ class _InprocEnginePool:
                 enqueue_span.add_arg("request_id", request_id)
                 enqueue_span.add_arg("engine_index", eng.index)
 
-    def pick_engine(self) -> int:
+    def pick_engine(self, request) -> int:
         with self._route_lock:
-            return min(self._engines, key=lambda eng: eng.inflight).index
+            return self._select_engine_locked(request).index
 
     def request_engine(self, owner: int, request_id: str) -> int | None:
         with self._route_lock:
@@ -686,8 +697,8 @@ class AsyncInprocClient:
                 span.add_arg("request_id", request.request_id)
                 span.add_arg("frontend_index", self.client_index)
 
-    def pick_engine(self) -> int:
-        return self._pool.pick_engine()
+    def pick_engine(self, request) -> int:
+        return self._pool.pick_engine(request)
 
     def get_request_engine(self, request_id: str) -> int | None:
         return self._pool.request_engine(self.client_index, request_id)
