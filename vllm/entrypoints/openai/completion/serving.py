@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
-import functools
 import io
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -15,7 +14,6 @@ from fastapi import Request
 
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.logger import RequestLogger
-from vllm.entrypoints.openai import ft_serialize
 from vllm.entrypoints.openai.completion.protocol import (
     CompletionLogProbs,
     CompletionRequest,
@@ -378,15 +376,17 @@ class OpenAIServingCompletion(OpenAIServing):
 
                     if request.logprobs is not None:
                         assert out_logprobs is not None, "Did not output logprobs"
+                        logprobs = self._create_completion_logprobs(
+                            token_ids=delta_token_ids,
+                            top_logprobs=out_logprobs,
+                            num_output_top_logprobs=request.logprobs,
+                            tokenizer=tokenizer,
+                            initial_text_offset=previous_text_lens[i],
+                            return_as_token_id=request.return_tokens_as_token_ids,
+                        )
+                    else:
+                        logprobs = None
 
-                    # Snapshot the per-request counters at the exact points the
-                    # serial path reads them: the logprobs build needs the text
-                    # offset *before* this delta is added, while the usage chunk
-                    # needs the token count *after*. We capture both on the loop
-                    # thread (keeping the counter updates strictly ordered) and
-                    # hand only immutable values to the render step, so the whole
-                    # build can run off-loop without touching shared state.
-                    initial_text_offset = previous_text_lens[i]
                     previous_text_lens[i] += len(output.text)
                     previous_num_tokens[i] += len(output.token_ids)
                     finish_reason = output.finish_reason
@@ -394,51 +394,45 @@ class OpenAIServingCompletion(OpenAIServing):
 
                     self._raise_if_error(finish_reason, request_id)
 
-                    stamp_fingerprint = (
+                    chunk = CompletionStreamResponse(
+                        id=request_id,
+                        object="text_completion",
+                        created=created_time,
+                        model=model_name,
+                        choices=[
+                            CompletionResponseStreamChoice(
+                                index=i,
+                                text=delta_text,
+                                logprobs=logprobs,
+                                finish_reason=finish_reason,
+                                stop_reason=stop_reason,
+                                prompt_token_ids=prompt_token_ids_to_return,
+                                token_ids=(
+                                    as_list(output.token_ids)
+                                    if request.return_token_ids
+                                    else None
+                                ),
+                            )
+                        ],
+                    )
+                    # Stamp on terminal chunk only when no trailing usage chunk
+                    # will follow (that one is the true final message).
+                    if (
                         not include_usage
                         and self.system_fingerprint is not None
                         and finish_reason is not None
-                    )
-                    usage_tokens = (
-                        (num_prompt_tokens[prompt_idx], previous_num_tokens[i])
-                        if include_continuous_usage
-                        else None
-                    )
-                    ret_token_ids = (
-                        as_list(output.token_ids)
-                        if request.return_token_ids
-                        else None
-                    )
+                    ):
+                        chunk.system_fingerprint = self.system_fingerprint
+                    if include_continuous_usage:
+                        prompt_tokens = num_prompt_tokens[prompt_idx]
+                        completion_tokens = previous_num_tokens[i]
+                        chunk.usage = UsageInfo(
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            total_tokens=prompt_tokens + completion_tokens,
+                        )
 
-                    # Build logprobs + construct the pydantic chunk + serialize
-                    # as ONE unit. When VLLM_FT_SERIALIZE_SHARDS is set this whole
-                    # unit is offloaded to the FT pool so concurrent streams build
-                    # in parallel under free-threading; otherwise it runs inline
-                    # exactly as before (same thread, same order).
-                    render = functools.partial(
-                        self._render_completion_chunk_json,
-                        request_id=request_id,
-                        created_time=created_time,
-                        model_name=model_name,
-                        index=i,
-                        delta_text=delta_text,
-                        delta_token_ids=delta_token_ids,
-                        out_logprobs=out_logprobs,
-                        num_output_top_logprobs=request.logprobs,
-                        tokenizer=tokenizer,
-                        initial_text_offset=initial_text_offset,
-                        return_as_token_id=request.return_tokens_as_token_ids,
-                        finish_reason=finish_reason,
-                        stop_reason=stop_reason,
-                        prompt_token_ids_to_return=prompt_token_ids_to_return,
-                        ret_token_ids=ret_token_ids,
-                        stamp_fingerprint=stamp_fingerprint,
-                        usage_tokens=usage_tokens,
-                    )
-                    if ft_serialize.OFFLOAD:
-                        response_json = await ft_serialize.run_in_pool(render)
-                    else:
-                        response_json = render()
+                    response_json = chunk.model_dump_json(exclude_unset=True)
                     yield f"data: {response_json}\n\n"
 
             total_prompt_tokens = sum(num_prompt_tokens)
@@ -607,81 +601,6 @@ class OpenAIServingCompletion(OpenAIServing):
             system_fingerprint=self.system_fingerprint,
             kv_transfer_params=kv_transfer_params,
         )
-
-    def _render_completion_chunk_json(
-        self,
-        *,
-        request_id: str,
-        created_time: int,
-        model_name: str,
-        index: int,
-        delta_text: str,
-        delta_token_ids: GenericSequence[int],
-        out_logprobs: GenericSequence[dict[int, Logprob] | None] | None,
-        num_output_top_logprobs: int | None,
-        tokenizer: TokenizerLike | None,
-        initial_text_offset: int,
-        return_as_token_id: bool | None,
-        finish_reason: str | None,
-        stop_reason: int | str | None,
-        prompt_token_ids_to_return: list[int] | None,
-        ret_token_ids: list[int] | None,
-        stamp_fingerprint: bool,
-        usage_tokens: tuple[int, int] | None,
-    ) -> str:
-        """Build + serialize one streaming completion chunk, returning the SSE
-        JSON payload string.
-
-        This bundles the three per-token frontend steps -- the logprobs payload
-        build (the dominant cost with ``logprobs`` requested), the pydantic
-        response-model construction (which runs the ``__log_extra_fields__``
-        validator), and ``model_dump_json`` -- into a single pure function of
-        immutable inputs. The serial path calls it inline (unchanged behaviour);
-        the free-threaded path offloads it whole to a worker thread so concurrent
-        streams do this work in parallel instead of serially on the event loop.
-        """
-        if num_output_top_logprobs is not None:
-            assert out_logprobs is not None, "Did not output logprobs"
-            logprobs = self._create_completion_logprobs(
-                token_ids=delta_token_ids,
-                top_logprobs=out_logprobs,
-                num_output_top_logprobs=num_output_top_logprobs,
-                tokenizer=tokenizer,
-                initial_text_offset=initial_text_offset,
-                return_as_token_id=return_as_token_id,
-            )
-        else:
-            logprobs = None
-
-        chunk = CompletionStreamResponse(
-            id=request_id,
-            object="text_completion",
-            created=created_time,
-            model=model_name,
-            choices=[
-                CompletionResponseStreamChoice(
-                    index=index,
-                    text=delta_text,
-                    logprobs=logprobs,
-                    finish_reason=finish_reason,
-                    stop_reason=stop_reason,
-                    prompt_token_ids=prompt_token_ids_to_return,
-                    token_ids=ret_token_ids,
-                )
-            ],
-        )
-        # Stamp on terminal chunk only when no trailing usage chunk
-        # will follow (that one is the true final message).
-        if stamp_fingerprint:
-            chunk.system_fingerprint = self.system_fingerprint
-        if usage_tokens is not None:
-            prompt_tokens, completion_tokens = usage_tokens
-            chunk.usage = UsageInfo(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=prompt_tokens + completion_tokens,
-            )
-        return chunk.model_dump_json(exclude_unset=True)
 
     def _create_completion_logprobs(
         self,
