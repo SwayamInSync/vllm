@@ -247,6 +247,10 @@ class _InprocEnginePool:
                 raise RuntimeError("in-process engine pool is closed")
             if self._started:
                 return
+            if os.environ.get("VLLM_FT_IMMORTALIZE", "0") == "1":
+                from vllm.v1.engine.ft_immortal import immortalize_shared_objects
+
+                immortalize_shared_objects()
             for eng in self._engines:
                 eng.thread = threading.Thread(
                     target=self._run_engine_loop,
