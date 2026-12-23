@@ -725,26 +725,26 @@ def current_stream() -> torch.cuda.Stream:
 
 
 # Global auxiliary stream for running operations in background streams.
-# We have single global auxiliary stream to avoid an explosion of streams
+# We have a single auxiliary stream per GPU to avoid an explosion of streams
 # for every layer (and make profiling look sane).
 #
 # aux_stream() is currently used for:
 #   - MoE shared_expert overlap with router
-_aux_stream: torch.cuda.Stream | None = None
+_aux_streams: dict[int, torch.cuda.Stream] = {}
 
 
 def aux_stream() -> torch.cuda.Stream | None:
     """
-    Ensures aux_stream is initialized only once
+    Ensures aux_stream is initialized only once per GPU
     """
-    global _aux_stream
-
     from vllm.platforms import current_platform
 
-    if _aux_stream is None and current_platform.is_cuda_alike():
-        _aux_stream = torch.cuda.Stream()
-
-    return _aux_stream
+    if not current_platform.is_cuda_alike():
+        return None
+    device = torch.cuda.current_device()
+    if device not in _aux_streams:
+        _aux_streams[device] = torch.cuda.Stream()
+    return _aux_streams[device]
 
 
 def weak_ref_tensor(tensor: Any) -> Any:

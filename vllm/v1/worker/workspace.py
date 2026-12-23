@@ -24,8 +24,14 @@ def _compute_bytes(shape: tuple[int, ...], dtype: torch.dtype) -> int:
 _MB = 1024**2
 _GiB = 1024**3
 
-# Global workspace manager instance
-_manager: "WorkspaceManager | None" = None
+# One workspace manager per GPU: in-process engines share this module.
+_managers: "dict[int, WorkspaceManager]" = {}
+
+
+def _find_manager() -> "WorkspaceManager | None":
+    if len(_managers) > 1:
+        return _managers.get(torch.accelerator.current_device_index())
+    return next(iter(_managers.values()), None)
 
 
 class WorkspaceManager:
@@ -197,7 +203,7 @@ def is_workspace_manager_initialized() -> bool:
     Returns:
         True if workspace manager is initialized, False otherwise.
     """
-    return _manager is not None
+    return _find_manager() is not None
 
 
 def current_workspace_manager() -> "WorkspaceManager":
@@ -206,11 +212,12 @@ def current_workspace_manager() -> "WorkspaceManager":
     Raises:
         AssertionError: If workspace manager has not been initialized.
     """
-    assert _manager is not None, (
+    manager = _find_manager()
+    assert manager is not None, (
         "WorkspaceManager not initialized. Call init_workspace_manager() "
         "with a device before using workspace functions."
     )
-    return _manager
+    return manager
 
 
 def init_workspace_manager(
@@ -225,15 +232,15 @@ def init_workspace_manager(
         device: The device to allocate workspace on.
         num_ubatches: Number of workspace ubatch slots. Defaults to 1.
     """
-    global _manager
-    if _manager is not None:
+    index = torch.device(device).index or 0
+    if index in _managers:
         logger.warning(
             "WorkspaceManager already initialized on device %s, "
             "reinitializing on device %s",
-            _manager._device,
+            _managers[index]._device,
             device,
         )
-    _manager = WorkspaceManager(device, num_ubatches)
+    _managers[index] = WorkspaceManager(device, num_ubatches)
 
 
 def lock_workspace() -> None:
@@ -275,5 +282,5 @@ def reset_workspace_manager() -> None:
     This is primarily intended for testing purposes to allow tests
     to reinitialize the workspace manager cleanly.
     """
-    global _manager
-    _manager = None
+    if (manager := _find_manager()) is not None:
+        del _managers[torch.device(manager._device).index or 0]

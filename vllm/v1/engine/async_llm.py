@@ -289,7 +289,17 @@ class AsyncLLM(EngineClient):
 
         # Loggers.
         self.logger_manager: StatLoggerManager | None = None
-        if self.log_stats:
+        inproc = _os.environ.get("VLLM_FT_INPROC", "0") == "1"
+        if self.log_stats and inproc:
+            # Shared by all API threads, so the statistics are complete.
+            self.logger_manager = self.engine_core.stat_loggers(
+                vllm_config=vllm_config,
+                engine_idxs=self.engine_core.engine_ranks_managed,
+                custom_stat_loggers=custom_stat_loggers,
+                enable_default_loggers=log_stats,
+                aggregate_engine_logging=aggregate_engine_logging,
+            )
+        elif self.log_stats:
             self.logger_manager = StatLoggerManager(
                 vllm_config=vllm_config,
                 engine_idxs=self.engine_core.engine_ranks_managed,
@@ -301,6 +311,7 @@ class AsyncLLM(EngineClient):
             self.logger_manager.log_engine_initialized()
 
         self._client_count = client_count
+        self._writes_stats_log = client_index == 0 or not inproc
 
         self.output_handler: asyncio.Task | None = None
         try:
@@ -325,6 +336,17 @@ class AsyncLLM(EngineClient):
                 "VLLM_FT_PROFILE_PROCESS_WIDE=1 requires a Torch profiler "
                 "with ignore_frontend=false"
             )
+
+        if (
+            inproc
+            and client_count == 1
+            and vllm_config.profiler_config.profiler == "torch"
+            and not vllm_config.profiler_config.ignore_frontend
+        ):
+            # Torch has one profiling session per process: a second one, for the
+            # engines, crashes when both stop.
+            process_wide_ft_profile = True
+        self._ft_process_wide_profile = process_wide_ft_profile
 
         brokered_process_wide_profile = (
             process_wide_ft_profile and client_count > 1
@@ -848,6 +870,17 @@ class AsyncLLM(EngineClient):
 
         loop.call_soon_threadsafe(_set)
 
+    def _ft_record(self, outputs, iteration_stats: IterationStats | None) -> None:
+        """Log one step's statistics (called from a shard thread)."""
+        with self._ft_mm_stats_lock:
+            mm_cache_stats = self.renderer.stat_mm_cache()
+        self.logger_manager.record(
+            engine_idx=outputs.engine_index,
+            scheduler_stats=outputs.scheduler_stats,
+            iteration_stats=iteration_stats,
+            mm_cache_stats=mm_cache_stats,
+        )
+
     def _run_output_handler(self):
         """Background loop: pulls from EngineCore and pushes to AsyncStreams."""
 
@@ -860,10 +893,16 @@ class AsyncLLM(EngineClient):
             # from the loop FIRST (they capture the loop), then the shard
             # handler threads. A sentinel future keeps is_running() correct.
             self._ft_loop = asyncio.get_running_loop()
+            self._ft_mm_stats_lock = threading.Lock()
             self.engine_core.ensure_started()
             self.output_handler = self._ft_loop.create_future()
-            self.output_processor.start(error_cb=self._ft_shard_error)
+            self.output_processor.start(
+                error_cb=self._ft_shard_error,
+                record=self._ft_record if self.logger_manager else None,
+            )
             return
+
+        self.output_processor.prepare_threads()
 
         # Ensure that the task doesn't have a circular ref back to the AsyncLLM
         # object, or else it won't be garbage collected and cleaned up properly.
@@ -1119,7 +1158,7 @@ class AsyncLLM(EngineClient):
         return self.observability_config.otlp_traces_endpoint is not None
 
     async def do_log_stats(self) -> None:
-        if self.logger_manager:
+        if self.logger_manager and self._writes_stats_log:
             self.logger_manager.log()
 
     async def check_health(self) -> None:
@@ -1128,17 +1167,7 @@ class AsyncLLM(EngineClient):
             raise self.dead_error
 
     async def start_profile(self, profile_prefix: str | None = None) -> None:
-        # Free-threaded in-proc serving runs the frontend profiler and the
-        # per-engine worker profilers in ONE process. torch/Kineto keeps a
-        # process-global profiling session, so those torch profilers cannot
-        # coexist (the second to start fails with "Can't disable Kineto
-        # profiler when it's not running").
-        # VLLM_FT_PROFILE_PROCESS_WIDE=1 uses that single AsyncLLM-owned
-        # session for both CPU and CUDA activity across all in-process engines.
-        _process_wide = (
-            os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
-        )
-        if _process_wide:
+        if self._ft_process_wide_profile:
             await self._control_process_wide_profile(start=True)
             return
         coros = []
@@ -1148,10 +1177,7 @@ class AsyncLLM(EngineClient):
         await asyncio.gather(*coros)
 
     async def stop_profile(self) -> None:
-        _process_wide = (
-            os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
-        )
-        if _process_wide:
+        if self._ft_process_wide_profile:
             await self._control_process_wide_profile(start=False)
             return
         coros = []

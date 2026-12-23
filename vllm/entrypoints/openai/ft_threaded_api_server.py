@@ -12,12 +12,14 @@ import threading
 
 import uvloop
 
+import vllm.envs as envs
 from vllm.entrypoints.openai.api_server import (
     create_server_socket,
     run_server_worker,
     setup_server,
 )
 from vllm.logger import init_logger
+from vllm.multimodal.media.connector import set_media_thread_count
 from vllm.utils.system_utils import decorate_logs
 from vllm.v1.engine.async_inproc_client import InprocEnginePoolFactory
 from vllm.v1.engine.async_llm import (
@@ -74,6 +76,8 @@ def _run_worker(
         if not shutdown_event.is_set():
             raise RuntimeError("frontend worker exited before coordinated shutdown")
     except BaseException as exc:  # noqa: BLE001 - propagate worker failures
+        # The first one reported is not always the one that caused the others.
+        logger.error("FT API frontend thread %d failed", index, exc_info=exc)
         errors.put((index, exc))
         shutdown_event.set()
         try:
@@ -85,15 +89,13 @@ def _run_worker(
 
 
 def _make_worker_sockets(listener: socket.socket, count: int) -> list[socket.socket]:
+    # The API servers start listening, so the port stays closed until they are ready.
     if listener.family == socket.AF_UNIX:
-        listener.listen(socket.SOMAXCONN)
         return [listener.dup() for _ in range(count)]
     sockets: list[socket.socket] = []
     try:
         for _ in range(count):
-            sock = create_server_socket(listener.getsockname())
-            sockets.append(sock)
-            sock.listen(socket.SOMAXCONN)
+            sockets.append(create_server_socket(listener.getsockname()))
     except BaseException:
         for sock in sockets:
             sock.close()
@@ -108,10 +110,12 @@ def run_ft_threaded_api_server(args, **uvicorn_kwargs) -> None:
         raise ValueError("threaded frontend launcher requires at least two threads")
     if os.getenv("VLLM_FT_INPROC", "0") != "1":
         raise ValueError("VLLM_FT_API_THREADS requires VLLM_FT_INPROC=1")
-    if not args.disable_log_stats:
-        raise ValueError("threaded frontend research mode requires --disable-log-stats")
-    if getattr(args, "enable_server_load_tracking", False):
-        raise ValueError("threaded frontend mode does not support load tracking")
+    if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
+        # As in run_multi_api_server: only one API server would know the adapter.
+        raise ValueError(
+            "VLLM_ALLOW_RUNTIME_LORA_UPDATING cannot be used with api_server_count > 1"
+        )
+    set_media_thread_count(envs.VLLM_MEDIA_LOADING_THREAD_COUNT * count)
 
     decorate_logs("APIServer", skip_if_decorated=True)
     listen_address, listener = setup_server(args)

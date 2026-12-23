@@ -165,20 +165,20 @@ FLASHINFER_MAX_SEQLEN_BUCKETS = [
     128 * 1024,
 ]
 
-# Workspace buffer for FlashInfer CuDNN backend
+# Workspace buffer for FlashInfer CuDNN backend, by GPU
 FLASHINFER_CUDNN_WORKSPACE_SIZE_BYTES = 128 * 1024 * 1024
-_flashinfer_workspace_buffer: torch.Tensor | None = None
+_flashinfer_workspace_buffers: dict[int, torch.Tensor] = {}
 
 
 def _get_flashinfer_workspace_buffer() -> torch.Tensor:
-    global _flashinfer_workspace_buffer
-    if _flashinfer_workspace_buffer is None:
-        _flashinfer_workspace_buffer = torch.zeros(
+    device = torch.cuda.current_device()
+    if device not in _flashinfer_workspace_buffers:
+        _flashinfer_workspace_buffers[device] = torch.zeros(
             FLASHINFER_CUDNN_WORKSPACE_SIZE_BYTES,
             dtype=torch.uint8,
             device="cuda",
         )
-    return _flashinfer_workspace_buffer
+    return _flashinfer_workspace_buffers[device]
 
 
 def add_padding_to_seqlens(

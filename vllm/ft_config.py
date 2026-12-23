@@ -40,8 +40,24 @@ def _unsupported(args: argparse.Namespace) -> str | None:
         return "multi-node serving needs processes"
     if getattr(args, "distributed_executor_backend", None) not in (None, "uni"):
         return "an explicit distributed executor backend was requested"
-    if is_set("enable_elastic_ep"):
-        return "elastic expert parallelism needs processes"
+    if is_set("enable_elastic_ep") or is_set("enable_expert_parallel"):
+        return "expert parallelism needs processes"
+    if getattr(args, "data_parallel_backend", None) == "ray":
+        return "the Ray backend starts its own processes"
+    if is_set("enable_dbo") or (getattr(args, "ubatch_size", None) or 0) > 1:
+        return "micro-batching keeps its state per process"
+    if (
+        is_set("kv_transfer_config")
+        or is_set("ec_transfer_config")
+        or is_set("kv_offloading_size")
+    ):
+        return "cache transfer and offloading keep one connector per process"
+    if (getattr(args, "data_parallel_size", None) or 1) > 1 and _torch_profiler(
+        args, frontend=False
+    ):
+        return "the torch profiler has one session per process"
+    if is_set("numa_bind"):
+        return "NUMA binding is set per process"
     if envs.VLLM_RUST_FRONTEND_PATH:
         return "the Rust frontend runs outside this process"
     return None
@@ -82,21 +98,25 @@ def configure_serving(args: argparse.Namespace) -> None:
         "VLLM_FT_IMMORTALIZE": "1",
         "VLLM_FT_MODEL_THREAD": "0" if _uses_speculation(args) else "1",
     }
+    if _torch_profiler(args, frontend=True):
+        defaults["VLLM_FT_PROFILE_PROCESS_WIDE"] = "1"
     for name, value in defaults.items():
         if not os.environ.get(name):
             os.environ[name] = value
 
     args.data_parallel_size = 1
     args.api_server_count = 1
-    if api_threads > 1 and not getattr(args, "disable_log_stats", True):
-        logger.warning(
-            "Engine statistics are not collected with several API threads; "
-            "continuing as with --disable-log-stats."
-        )
-        args.disable_log_stats = True
     logger.info(
         "Free-threaded serving: %s",
         " ".join(f"{name[8:]}={os.environ[name]}" for name in defaults),
+    )
+
+
+def _torch_profiler(args: argparse.Namespace, *, frontend: bool) -> bool:
+    config = getattr(args, "profiler_config", None)
+    return (
+        getattr(config, "profiler", None) == "torch"
+        and config.ignore_frontend is not frontend
     )
 
 

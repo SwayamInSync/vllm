@@ -43,23 +43,33 @@ so no parallel_state patch is required.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import os
 import queue
 import threading
 import time
-from collections import defaultdict
-from collections.abc import Awaitable, Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 from typing import Any
 
 import torch
 
 from vllm.logger import init_logger
 from vllm.profiler.ipc_trace import trace_span
-from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
-from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine import (
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    FinishReason,
+    UtilityOutput,
+)
+from vllm.v1.engine.core import EngineCore, EngineCoreProc
+from vllm.v1.engine.core_client import AsyncMPClient
+from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.metrics.loggers import StatLoggerManager
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 from vllm.v1.request import Request, RequestStatus
 
@@ -68,6 +78,7 @@ logger = init_logger(__name__)
 # Input-queue message kinds.
 _ADD = "add"
 _ABORT = "abort"
+_CALL = "call"
 _HASHING = "hashing"
 _HASHED = "hashed"
 
@@ -134,6 +145,25 @@ def apply_forward_context_tls_patch() -> None:
     _FWD_CTX_PATCHED = True
 
 
+class InprocEngineCore(EngineCore):
+    """EngineCore that pauses and reports idleness as the engine process does."""
+
+    engines_running = False
+    finish_early: Callable[[int, list[str], FinishReason], None]
+
+    has_work = EngineCoreProc.has_work
+    pause_scheduler = EngineCoreProc.pause_scheduler
+    _pause_complete = EngineCoreProc._pause_complete
+    _notify_idle_state_callbacks = EngineCoreProc._notify_idle_state_callbacks
+    _send_abort_outputs = EngineCoreProc._send_abort_outputs
+    _send_abort_outputs_to_client = EngineCoreProc._send_abort_outputs_to_client
+
+    def _send_finish_outputs_to_client(
+        self, req_ids: list[str], client_index: int, finish_reason: FinishReason
+    ) -> None:
+        self.finish_early(client_index, req_ids, finish_reason)
+
+
 class _Engine:
     """One in-process EngineCore plus its step thread and bookkeeping."""
 
@@ -147,6 +177,8 @@ class _Engine:
         # Requests being hashed off-thread, with the messages that arrived for
         # them meanwhile. Touched only by the step thread.
         self.hashing: dict[str, list[tuple[str, Any]]] = {}
+        self.backlog: deque[tuple[str, Any]] = deque()  # read before input_q
+        self.calls: set[Future] = set()  # started and not finished
         self.exc: BaseException | None = None
         self.aborted_all = False
         self.drained = threading.Event()
@@ -173,7 +205,9 @@ class _InprocEnginePool:
             core = self._build_engine_core(
                 vllm_config, executor_class, log_stats, index, num_engines
             )
-            self._engines.append(_Engine(index, core))
+            eng = _Engine(index, core)
+            core.finish_early = partial(self._finish_early, eng)
+            self._engines.append(eng)
 
         self._prehash_min_tokens = int(
             os.environ.get("VLLM_FT_PREHASH_MIN_TOKENS", "2048")
@@ -191,7 +225,6 @@ class _InprocEnginePool:
         self._client_lock = threading.Lock()
         self._route_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
-        self._admin_lock = threading.Lock()
         self._req_engine: dict[str, int] = {}
         self._req_owner: dict[str, int] = {}
         self._owner_submitted = {index: 0 for index in range(expected_clients)}
@@ -224,9 +257,9 @@ class _InprocEnginePool:
 
     def _build_engine_core(
         self, vllm_config, executor_class, log_stats, index, num_engines
-    ) -> EngineCore:
+    ) -> InprocEngineCore:
         if num_engines == 1:
-            return EngineCore(
+            return InprocEngineCore(
                 vllm_config,
                 executor_class,
                 log_stats,
@@ -237,9 +270,12 @@ class _InprocEnginePool:
 
         cfg = copy.deepcopy(vllm_config)
         cfg.device_config.device = torch.device(f"cuda:{index}")
+        # As run_engine_core does. The local rank would be added to the device.
+        cfg.parallel_config.data_parallel_index = index
+        cfg.parallel_config.data_parallel_rank_local = 0
         torch.cuda.set_device(index)
         _ROPE_DICT.clear()
-        core = EngineCore(
+        core = InprocEngineCore(
             cfg,
             executor_class,
             log_stats,
@@ -280,52 +316,77 @@ class _InprocEnginePool:
                     name=f"ft-inproc-engine-{eng.index}",
                     daemon=True,
                 )
+                eng.thread.start()
+            # Only now, so that other API threads find running engines.
             self._started = True
-            threads = [eng.thread for eng in self._engines]
-        for thread in threads:
-            assert thread is not None
-            thread.start()
 
     def _run_engine_loop(self, eng: _Engine) -> None:
         try:
             if len(self._engines) > 1:
                 torch.cuda.set_device(eng.index)
             core = eng.core
-            scheduler = core.scheduler
+            wait = 0.0
             while not self._closed:
-                self._drain_input(eng, block=not scheduler.has_requests())
+                if not core.has_work():
+                    core._notify_idle_state_callbacks()
+                    wait = 0.05
+                self._drain_input(eng, wait)
                 if self._closed:
                     break
                 if self._draining:
                     self._handle_drain(eng)
-                if not scheduler.has_requests():
+                if not core.has_work():
                     continue
                 outputs_by_owner, model_executed = core.step_fn()
                 core.post_step(model_executed=model_executed)
-                if not outputs_by_owner:
-                    continue
-                for owner, outputs in outputs_by_owner.items():
+                for owner, outputs in (outputs_by_owner or {}).items():
                     self._dispatch_outputs(eng, owner, outputs)
+                # Requests that cannot run yet, for example while their grammar
+                # compiles. EngineCoreProc sleeps for 1 ms.
+                idle = not model_executed and core.scheduler.has_requests()
+                wait = 0.001 if idle else 0.0
         except BaseException as exc:  # noqa: BLE001 - surface to every frontend
             logger.exception("In-process engine %d loop failed", eng.index)
             eng.exc = exc
             self._deliver_error(exc)
+        finally:
+            self._fail_calls(eng)
 
-    def _drain_input(self, eng: _Engine, block: bool) -> None:
-        first = True
+    def _drain_input(self, eng: _Engine, wait: float) -> None:
+        """Handle all queued input, waiting up to ``wait`` seconds for the first."""
         while True:
             try:
                 with trace_span("FT await input reference", "ipc_wait"):
-                    if first and block:
-                        kind, payload = eng.input_q.get(timeout=0.05)
-                    else:
-                        kind, payload = eng.input_q.get_nowait()
+                    kind, payload = self._next_message(eng, wait)
             except queue.Empty:
                 return
-            first = False
+            wait = 0.0
             if kind is None:
                 return
             self._handle_input(eng, kind, payload)
+
+    @staticmethod
+    def _next_message(eng: _Engine, wait: float) -> tuple[str, Any]:
+        if eng.backlog:
+            return eng.backlog.popleft()
+        return eng.input_q.get(wait > 0, wait or None)
+
+    def _finish_hashing(self, eng: _Engine) -> None:
+        """Admit requests sent before a call that are still being hashed.
+
+        Stock's input thread hashes in order, so a call never overtakes a request.
+        """
+        later = []
+        while eng.hashing and not self._closed:
+            try:
+                kind, payload = self._next_message(eng, 0.05)
+            except queue.Empty:
+                continue
+            if kind == _HASHED and payload[0].request_id in eng.hashing:
+                self._handle_input(eng, kind, payload)
+            else:
+                later.append((kind, payload))
+        eng.backlog.extendleft(reversed(later))
 
     def _handle_input(self, eng: _Engine, kind: str, payload: Any) -> None:
         if kind == _HASHING:
@@ -335,10 +396,10 @@ class _InprocEnginePool:
             waiting = eng.hashing.pop(request.request_id)
             if isinstance(req, BaseException):
                 self._reject(eng, request, req)
-                return
-            if self._admit(eng, request, req):
-                for message in waiting:
-                    self._handle_input(eng, *message)
+            else:
+                self._admit(eng, request, req)
+            for message in waiting:
+                self._handle_input(eng, *message)
         elif kind == _ADD:
             waiting = eng.hashing.get(payload.request_id)
             if waiting is None:
@@ -355,6 +416,58 @@ class _InprocEnginePool:
                     waiting.append((_ABORT, [request_id]))
             if ready:
                 eng.core.abort_requests(ready)
+        elif kind == _CALL:
+            self._finish_hashing(eng)
+            self._run_call(eng, *payload)
+
+    def _run_call(self, eng: _Engine, future: Future, method: str, args: tuple) -> None:
+        """Run an engine method, as EngineCoreProc does for UTILITY requests."""
+        if not future.set_running_or_notify_cancel():
+            return
+        if self._draining:
+            future.set_exception(Exception("Server shutting down"))
+            return
+        eng.calls.add(future)
+
+        def finish(output: UtilityOutput) -> None:
+            eng.calls.discard(future)
+            if output.failure_message is not None:
+                future.set_exception(Exception(output.failure_message))
+            else:
+                assert output.result is not None
+                future.set_result(output.result.result)
+
+        EngineCoreProc._invoke_utility_method(
+            method, lambda: getattr(eng.core, method)(*args), UtilityOutput(0), finish
+        )
+
+    def _fail_calls(self, eng: _Engine) -> None:
+        """The step thread ends. Nobody will finish the calls it still has."""
+        calls = []
+        with contextlib.suppress(KeyError):  # an API thread can be here as well
+            while True:
+                calls.append(eng.calls.pop())
+        while True:
+            try:
+                kind, payload = self._next_message(eng, 0)
+            except queue.Empty:
+                break
+            if kind == _CALL and payload[0].set_running_or_notify_cancel():
+                calls.append(payload[0])
+        for future in calls:
+            future.set_exception(EngineDeadError())
+
+    def call_all(self, method: str, *args) -> list[Future]:
+        """Run a method of every engine on its own step thread."""
+        self.start()
+        futures = []
+        for eng in self._engines:
+            future: Future = Future()
+            eng.input_q.put((_CALL, (future, method, args)))
+            if eng.exc is not None or not eng.thread.is_alive():
+                self._fail_calls(eng)
+            futures.append(future)
+        return futures
 
     def _finish_early(
         self, eng: _Engine, owner: int, request_ids: list[str], reason: FinishReason
@@ -382,28 +495,34 @@ class _InprocEnginePool:
         scheduler = eng.core.scheduler
         if self._aborting and not eng.aborted_all:
             eng.aborted_all = True
-            by_owner = defaultdict(list)
-            for request_id, owner in scheduler.finish_requests(
-                None, RequestStatus.FINISHED_ABORTED
-            ):
-                by_owner[owner].append(request_id)
-            for owner, request_ids in by_owner.items():
-                self._finish_early(eng, owner, request_ids, FinishReason.ABORT)
-        if not scheduler.has_requests() and not eng.hashing and eng.input_q.empty():
+            eng.core._send_abort_outputs(
+                scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+            )
+        if not eng.core.has_work() and not eng.hashing and eng.input_q.empty():
             eng.drained.set()
 
-    def _admit(self, eng: _Engine, request, req: Request | None = None) -> bool:
+    def _ensure_route(self, eng: _Engine, request) -> None:
+        """A failed chunk ends its session's route, but a later one can be queued."""
+        request_id = request.request_id
+        with self._route_lock:
+            if request_id not in self._req_owner:
+                self._req_owner[request_id] = request.client_index
+                self._req_engine[request_id] = eng.index
+                eng.inflight += 1
+
+    def _admit(self, eng: _Engine, request, req: Request | None = None) -> None:
+        self._ensure_route(eng, request)
         if self._draining:
             self._finish_early(
                 eng, request.client_index, [request.request_id], FinishReason.ABORT
             )
-            return False
+            return
         with trace_span("Core preprocess request", "core_schedule") as span:
             try:
                 req, wave = eng.core.preprocess_add_request(request, req)
             except Exception as exc:  # noqa: BLE001 - only this request fails
                 self._reject(eng, request, exc)
-                return False
+                return
             if span:
                 span.finish_timing()
                 span.add_arg("request_id", req.request_id)
@@ -413,7 +532,6 @@ class _InprocEnginePool:
                 span.finish_timing()
                 span.add_arg("request_id", req.request_id)
                 span.add_arg("engine_index", eng.index)
-        return True
 
     def _enqueue_add(self, eng: _Engine, request) -> None:
         """Queue a request, hashing a long prompt off the step thread first."""
@@ -466,11 +584,9 @@ class _InprocEnginePool:
                 )
 
             output_ids = {output.request_id for output in outputs.outputs}
-            finished_ids = {
-                output.request_id for output in outputs.outputs if output.finished
-            }
-            if outputs.finished_requests:
-                finished_ids.update(outputs.finished_requests)
+            # A streaming input session also ends each chunk with a finish reason,
+            # so only the scheduler's own set tells which requests are gone.
+            finished_ids = outputs.finished_requests or ()
 
             with self._route_lock:
                 # Aborted requests show up again in the scheduler's finished set.
@@ -517,6 +633,9 @@ class _InprocEnginePool:
         for eng in self._engines:
             if eng.exc is not None:
                 raise eng.exc
+        if request.resumable:
+            # The frontend and the engine both extend the prompt of a session.
+            request.prompt_token_ids = copy.copy(request.prompt_token_ids)
         with trace_span("FT route request reference", "ft_handoff") as route_span:
             with self._route_lock:
                 request_id = request.request_id
@@ -607,18 +726,20 @@ class _InprocEnginePool:
         return False
 
     def get_supported_tasks(self) -> tuple:
-        with self._admin_lock:
+        with self._lifecycle_lock:
             if self._supported_tasks is None:
                 self._supported_tasks = self._engines[0].core.get_supported_tasks()
             return self._supported_tasks
 
-    def run_all(self, method: str, *args):
-        with self._admin_lock:
-            return [getattr(eng.core, method)(*args) for eng in self._engines]
-
-    def run_first(self, method: str, *args):
-        with self._admin_lock:
-            return getattr(self._engines[0].core, method)(*args)
+    def sync_config(self, vllm_config) -> None:
+        """Copy back what the engines changed, as MPClient._apply_ready_response."""
+        configs = [eng.core.vllm_config for eng in self._engines]
+        vllm_config.model_config.max_model_len = min(
+            config.model_config.max_model_len for config in configs
+        )
+        vllm_config.cache_config.num_gpu_blocks = sum(
+            config.cache_config.num_gpu_blocks or 0 for config in configs
+        )
 
     def drain(self, timeout: float | None = None) -> None:
         """Finish running requests within ``timeout`` seconds, abort the rest."""
@@ -673,6 +794,35 @@ class _InprocEnginePool:
         )
 
 
+class _SharedStatLoggers(StatLoggerManager):
+    """One set of loggers for all API threads and engines of the process.
+
+    A thread of its own does the logging. Prometheus locks every value, so threads
+    that record the same metrics at the same time would mostly wait for each other.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._calls: queue.SimpleQueue = queue.SimpleQueue()
+        threading.Thread(target=self._run, name="ft-stats", daemon=True).start()
+
+    def _run(self) -> None:
+        while (call := self._calls.get()) is not None:
+            try:
+                call()
+            except Exception:
+                logger.exception("Logging the statistics failed")
+
+    def record(self, *args, **kwargs):
+        self._calls.put(partial(super().record, *args, **kwargs))
+
+    def log(self):
+        self._calls.put(super().log)
+
+    def close(self) -> None:
+        self._calls.put(None)
+
+
 class InprocEnginePoolFactory:
     """Lazily creates one engine pool and attaches loop-local clients to it."""
 
@@ -683,6 +833,14 @@ class InprocEnginePoolFactory:
         self.manager_owned = manager_owned
         self._lock = threading.Lock()
         self._pool: _InprocEnginePool | None = None
+        self._stat_loggers: _SharedStatLoggers | None = None
+
+    def stat_loggers(self, **kwargs) -> StatLoggerManager:
+        with self._lock:
+            if self._stat_loggers is None:
+                self._stat_loggers = _SharedStatLoggers(**kwargs)
+                self._stat_loggers.log_engine_initialized()
+            return self._stat_loggers
 
     def acquire(
         self,
@@ -718,6 +876,8 @@ class InprocEnginePoolFactory:
             pool, self._pool = self._pool, None
         if pool is not None:
             pool.shutdown(timeout)
+        if self._stat_loggers is not None:
+            self._stat_loggers.close()
 
 
 class _InprocResources:
@@ -732,9 +892,8 @@ class _InprocResources:
 class AsyncInprocClient:
     """Loop-local async view over a shared in-process EngineCore pool.
 
-    Implements the subset of the async EngineCoreClient interface that AsyncLLM
-    relies on for serving. Admin/rare operations delegate to engine 0 or fan out
-    to all engines as appropriate.
+    Implements the part of the async EngineCoreClient interface that AsyncLLM
+    uses. Administration calls are AsyncMPClient's and reach every engine.
     """
 
     def __init__(
@@ -778,6 +937,7 @@ class AsyncInprocClient:
         self._closed = False
         self._factory = factory
         self._pool = factory.acquire(self, vllm_config, executor_class, log_stats)
+        self._pool.sync_config(vllm_config)
         self._engine_output_qs: list[queue.Queue] = [
             queue.Queue() for _ in range(self._pool.num_engines)
         ]
@@ -875,80 +1035,42 @@ class AsyncInprocClient:
     def dp_engines_running(self) -> bool:
         return False
 
-    def _require_exclusive_admin(self, method: str) -> None:
-        if self._factory.expected_clients > 1:
-            raise NotImplementedError(
-                f"{method} is not supported by threaded FT frontends"
-            )
-
-    async def reset_mm_cache_async(self) -> None:
-        self._require_exclusive_admin("reset_mm_cache")
-        self._pool.run_all("reset_mm_cache")
-
-    async def reset_mm_cache_for_startup_async(self) -> None:
-        if self.client_index != 0:
-            raise RuntimeError("only frontend 0 may reset the shared startup cache")
-        with self._pool._route_lock:
-            if self._pool._req_engine:
-                raise RuntimeError(
-                    "cannot reset the startup cache with active requests"
-                )
-        self._pool.run_all("reset_mm_cache")
-
-    async def reset_prefix_cache_async(self) -> None:
-        self._require_exclusive_admin("reset_prefix_cache")
-        self._pool.run_all("reset_prefix_cache")
-
-    async def reset_encoder_cache_async(self) -> None:
-        self._require_exclusive_admin("reset_encoder_cache")
-        self._pool.run_all("reset_encoder_cache")
-
-    async def is_sleeping_async(self) -> bool:
-        self._require_exclusive_admin("is_sleeping")
-        return self._pool.run_first("is_sleeping")
-
-    async def sleep_async(self, level: int = 1) -> None:
-        self._require_exclusive_admin("sleep")
-        self._pool.run_all("sleep", level)
-
-    async def wake_up_async(self, tags: list[str] | None = None) -> None:
-        self._require_exclusive_admin("wake_up")
-        self._pool.run_all("wake_up", tags)
-
-    async def add_lora_async(self, lora_request) -> bool:
-        self._require_exclusive_admin("add_lora")
-        return all(self._pool.run_all("add_lora", lora_request))
-
-    async def remove_lora_async(self, lora_id: int) -> bool:
-        self._require_exclusive_admin("remove_lora")
-        return all(self._pool.run_all("remove_lora", lora_id))
-
-    async def list_loras_async(self) -> set[int]:
-        self._require_exclusive_admin("list_loras")
-        loras: set[int] = set()
-        for result in self._pool.run_all("list_loras"):
-            loras |= result
-        return loras
-
-    async def pin_lora_async(self, lora_id: int) -> bool:
-        self._require_exclusive_admin("pin_lora")
-        return all(self._pool.run_all("pin_lora", lora_id))
-
-    async def collective_rpc_async(
-        self,
-        method,
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict[str, Any] | None = None,
-    ):
-        self._require_exclusive_admin("collective_rpc")
-        return self._pool.run_first("collective_rpc", method, timeout, args, kwargs)
+    def stat_loggers(self, **kwargs) -> StatLoggerManager:
+        return self._factory.stat_loggers(**kwargs)
 
     async def profile_async(
         self, is_start: bool = True, profile_prefix: str | None = None
     ) -> None:
-        self._require_exclusive_admin("profile")
-        self._pool.run_all("profile", is_start, profile_prefix)
+        config = self._pool._engines[0].core.vllm_config.profiler_config
+        if self.num_engines > 1 and config.profiler == "torch":
+            raise NotImplementedError(
+                "The torch profiler has one session per process. Profile the "
+                "front end as well to record all engines in it."
+            )
+        await self.call_utility_async("profile", is_start, profile_prefix)
+
+    async def call_utility_async(self, method: str, *args) -> Any:
+        # Only the result from the first engine is returned, as in DPLBAsyncMPClient.
+        # A cancelled call still runs on every engine, like one that has been sent.
+        futures = map(asyncio.wrap_future, self._pool.call_all(method, *args))
+        return (await asyncio.shield(asyncio.gather(*futures)))[0]
+
+    pause_scheduler_async = AsyncMPClient.pause_scheduler_async
+    resume_scheduler_async = AsyncMPClient.resume_scheduler_async
+    is_scheduler_paused_async = AsyncMPClient.is_scheduler_paused_async
+    reset_mm_cache_async = AsyncMPClient.reset_mm_cache_async
+    reset_prefix_cache_async = AsyncMPClient.reset_prefix_cache_async
+    reset_encoder_cache_async = AsyncMPClient.reset_encoder_cache_async
+    sleep_async = AsyncMPClient.sleep_async
+    wake_up_async = AsyncMPClient.wake_up_async
+    is_sleeping_async = AsyncMPClient.is_sleeping_async
+    execute_dummy_batch_async = AsyncMPClient.execute_dummy_batch_async
+    add_lora_async = AsyncMPClient.add_lora_async
+    remove_lora_async = AsyncMPClient.remove_lora_async
+    list_loras_async = AsyncMPClient.list_loras_async
+    pin_lora_async = AsyncMPClient.pin_lora_async
+    save_sharded_state_async = AsyncMPClient.save_sharded_state_async
+    collective_rpc_async = AsyncMPClient.collective_rpc_async
 
     def drain(self, timeout: float | None = None) -> None:
         if not self._closed:
@@ -959,21 +1081,3 @@ class AsyncInprocClient:
             return
         self._closed = True
         self._factory.release(self, timeout)
-
-    # ------------------------------------------------------------------
-    # Unknown *_async admin methods -> clear error instead of AttributeError.
-    # ------------------------------------------------------------------
-
-    def _unsupported(self, name: str) -> Callable[..., Awaitable]:
-        async def _raise(*_a, **_k):
-            raise NotImplementedError(
-                f"{name} is not implemented for AsyncInprocClient (FT research "
-                f"in-process serving)."
-            )
-
-        return _raise
-
-    def __getattr__(self, name: str):
-        if name.endswith("_async"):
-            return self._unsupported(name)
-        raise AttributeError(name)

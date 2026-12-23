@@ -82,6 +82,10 @@ async def serve_http(
 
     loop = asyncio.get_running_loop()
 
+    if startup_barrier is not None:
+        # All API threads open the port together, once every one of them is ready.
+        await loop.run_in_executor(None, startup_barrier.wait)
+
     watchdog_task = loop.create_task(watchdog_loop(server, app.state.engine_client))
     server_task = loop.create_task(server.serve(sockets=[sock] if sock else None))
 
@@ -130,22 +134,7 @@ async def serve_http(
 
     shutdown_task = loop.create_task(handle_shutdown())
 
-    async def wait_until_started() -> None:
-        while not server.started:
-            if server_task.done():
-                await server_task
-                raise RuntimeError("HTTP server exited before startup completed")
-            await asyncio.sleep(0.01)
-        if startup_barrier is not None:
-            try:
-                startup_barrier.wait(timeout=900)
-            except threading.BrokenBarrierError as exc:
-                raise RuntimeError(
-                    "threaded frontend readiness barrier failed"
-                ) from exc
-
     try:
-        await wait_until_started()
         await server_task
         return dummy_shutdown()
     except asyncio.CancelledError:

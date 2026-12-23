@@ -79,6 +79,7 @@ class ShardedOutputProcessor:
         self._threads: list[threading.Thread] = []
         self._closed = False
         self._error_cb = None
+        self._record = None
 
     # -- request lifecycle --------------------------------------------------
 
@@ -143,18 +144,17 @@ class ShardedOutputProcessor:
                     return True
         return False
 
-    def update_scheduler_stats(self, scheduler_stats) -> None:
-        # Per-shard stats aggregation is out of scope for the research path;
-        # log_stats is disabled in this configuration.
-        pass
-
     # -- handler threads ----------------------------------------------------
 
-    def start(self, error_cb=None) -> None:
-        """Start one output-handler thread per shard (idempotent)."""
+    def start(self, error_cb=None, record=None) -> None:
+        """Start one output-handler thread per shard (idempotent).
+
+        ``record(outputs, iteration_stats)`` receives each step's statistics.
+        """
         if self._threads:
             return
         self._error_cb = error_cb
+        self._record = record
         for i in range(self._num_shards):
             t = threading.Thread(
                 target=self._handler_loop,
@@ -163,6 +163,8 @@ class ShardedOutputProcessor:
                 daemon=True,
             )
             self._threads.append(t)
+        for shard in self.shards:
+            shard.prepare_threads()
         for t in self._threads:
             t.start()
 
@@ -177,6 +179,8 @@ class ShardedOutputProcessor:
         shard = self.shards[i]
         client = self._client
         try:
+            if shard.tokenizer is not None:
+                shard.tokenizer.convert_ids_to_tokens([0])  # copied per thread
             while True:
                 eco = client.get_output_blocking(i, timeout=0.5)
                 if eco is None:
@@ -191,13 +195,13 @@ class ShardedOutputProcessor:
                     processed = shard.process_outputs(
                         eco.outputs, eco.timestamp, iteration_stats
                     )
+                    shard.update_scheduler_stats(eco.scheduler_stats)
                 if processed.reqs_to_abort:
                     client.abort_requests_threadsafe(processed.reqs_to_abort)
+                if self._record is not None:
+                    self._record(eco, iteration_stats)
                 # Reclaim shard-routing entries for finished requests.
                 finished = set(eco.finished_requests or ())
-                finished.update(
-                    output.request_id for output in eco.outputs if output.finished
-                )
                 finished.update(processed.reqs_to_abort)
                 if finished:
                     with self._lock:

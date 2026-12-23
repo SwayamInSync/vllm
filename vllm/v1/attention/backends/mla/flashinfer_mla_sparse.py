@@ -235,19 +235,18 @@ class FlashInferMLASparseMetadataBuilder(
         )
 
 
-# Global workspace buffer (lazily initialized)
-_fi_sparse_workspace: torch.Tensor | None = None
+# Workspace buffer per GPU (lazily initialized)
+_fi_sparse_workspaces: dict[torch.device, torch.Tensor] = {}
 
 
 def _get_workspace_buffer(device: torch.device) -> torch.Tensor:
-    global _fi_sparse_workspace
-    if _fi_sparse_workspace is None:
-        _fi_sparse_workspace = torch.zeros(
+    if device not in _fi_sparse_workspaces:
+        _fi_sparse_workspaces[device] = torch.zeros(
             FLASHINFER_MLA_SPARSE_WORKSPACE_BUFFER_SIZE,
             dtype=torch.uint8,
             device=device,
         )
-    return _fi_sparse_workspace
+    return _fi_sparse_workspaces[device]
 
 
 class FlashInferMLASparseImpl(SparseMLAAttentionImpl[FlashInferMLASparseMetadata]):

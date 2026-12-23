@@ -132,7 +132,6 @@ async def build_async_engine_client_from_engine_args(
 
     # Don't mutate the input client_config
     client_config = dict(client_config) if client_config else {}
-    shared_ft_pool = "_ft_pool_factory" in client_config
     client_count = client_config.pop("client_count", 1)
     client_index = client_config.pop("client_index", 0)
 
@@ -150,12 +149,7 @@ async def build_async_engine_client_from_engine_args(
 
         # Don't keep the dummy data in memory
         assert async_llm is not None
-        if shared_ft_pool:
-            await async_llm.renderer.clear_mm_cache_async()
-            if client_index == 0:
-                await async_llm.engine_core.reset_mm_cache_for_startup_async()
-        else:
-            await async_llm.reset_mm_cache()
+        await async_llm.reset_mm_cache()
 
         yield async_llm
     finally:
