@@ -43,13 +43,18 @@ from vllm.multimodal.processing.processor import (
     apply_token_matches,
     find_mm_placeholders,
 )
-from vllm.tokenizers.hf import HfTokenizer, maybe_make_thread_pool
+from vllm.tokenizers.hf import (
+    HfTokenizer,
+    ThreadSafeHFTokenizerMixin,
+    maybe_make_thread_pool,
+)
 from vllm.transformers_utils.chat_templates import get_chat_template_fallback_path
 from vllm.transformers_utils.processor import cached_get_processor
 from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
 
 from .base import BaseRenderer
+from .ft_encode_pool import get_encode_pool
 from .inputs.preprocess import parse_dec_only_prompt
 
 if TYPE_CHECKING:
@@ -813,6 +818,23 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
             maybe_make_thread_pool(
                 self.tokenizer, config.model_config.renderer_num_workers + 1
             )
+            self._use_encode_pool()
+
+    def _use_encode_pool(self) -> None:
+        pool = get_encode_pool()
+        if pool is None or not isinstance(self.tokenizer, ThreadSafeHFTokenizerMixin):
+            return
+        model = self.model_config
+        key = (
+            model.tokenizer,
+            model.tokenizer_revision,
+            model.tokenizer_mode,
+            model.runner_type,
+            model.trust_remote_code,
+            model.enable_prompt_embeds,
+        )
+        self._encode_tokenizer = pool.share(key, self.tokenizer)
+        self._encode_pool = pool
 
     def render_messages(
         self,

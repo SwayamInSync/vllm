@@ -22,6 +22,7 @@ from prometheus_client import CollectorRegistry
 from starlette.testclient import TestClient
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import PreTrainedTokenizerFast
 
 from vllm import ft_config
@@ -32,6 +33,10 @@ from vllm.entrypoints.openai.api_server import create_server_socket
 from vllm.entrypoints.openai.ft_threaded_api_server import _make_worker_sockets
 from vllm.entrypoints.serve.instrumentator import metrics as http_metrics
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.renderers import ft_encode_pool
+from vllm.renderers.base import BaseRenderer
+from vllm.renderers.hf import HfRenderer
+from vllm.renderers.params import TokenizeParams
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tokenizers import hf as hf_tokenizers
 from vllm.tokenizers import maybe_make_thread_pool
@@ -1254,3 +1259,113 @@ def test_output_threads_copy_the_tokenizer_before_the_first_batch(monkeypatch):
     processor._ft_pool.shutdown()
     # Each by the thread that uses it: another thread's copy is about 5% slower.
     assert len(set(copied_by)) == 3
+
+
+@pytest.fixture
+def text_renderers(monkeypatch):
+    """The renderers of two API servers, whose prompts two threads tokenize."""
+    monkeypatch.setenv("VLLM_FT_ENCODE_THREADS", "2")
+    monkeypatch.setenv("VLLM_FT_TOKENIZER_THREADLOCAL", "1")
+    monkeypatch.setattr(ft_encode_pool, "_encode_pool", None)
+    monkeypatch.setattr(BaseRenderer, "__init__", bare_renderer)
+    model = SimpleNamespace(
+        tokenizer="words",
+        tokenizer_revision=None,
+        tokenizer_mode="auto",
+        runner_type="generate",
+        trust_remote_code=False,
+        enable_prompt_embeds=False,
+        renderer_num_workers=1,
+        hf_config=SimpleNamespace(),
+    )
+    # API servers that start together each load a tokenizer of their own.
+    tokenizers = [word_tokenizer(), word_tokenizer()]
+    for tokenizer in tokenizers:
+        tokenizer.backend_tokenizer.pre_tokenizer = WhitespaceSplit()
+    return [HfRenderer(SimpleNamespace(model_config=model), x) for x in tokenizers]
+
+
+def bare_renderer(self, config, tokenizer):
+    self.model_config = config.model_config
+    self.tokenizer = tokenizer
+    self._executor = ThreadPoolExecutor(1)
+    self._async_tokenizer = self._encode_pool = None
+
+
+def encode(renderer, prompt, limit=None):
+    params = TokenizeParams(max_total_tokens=100, truncate_prompt_tokens=limit)
+    return renderer._tokenize_prompt_async({"prompt": prompt}, params)
+
+
+def test_a_prompt_is_ready_before_the_ones_it_came_with(text_renderers, monkeypatch):
+    renderer = text_renderers[0]
+    release = threading.Event()
+    call = type(renderer.tokenizer).__call__
+
+    def slow_prompt(self, prompt, **kwargs):
+        if prompt == "w9 w9":
+            release.wait(10)
+        return call(self, prompt, **kwargs)
+
+    monkeypatch.setattr(type(renderer.tokenizer), "__call__", slow_prompt)
+
+    async def run():
+        slow = asyncio.ensure_future(encode(renderer, "w9 w9"))
+        others = asyncio.gather(*(encode(renderer, f"w{i}") for i in range(1, 5)))
+        try:
+            done = await asyncio.wait_for(others, 5)
+            assert not slow.done()
+        finally:
+            release.set()
+        return [x["prompt_token_ids"] for x in [*done, await slow]]
+
+    assert asyncio.run(run()) == [[1], [2], [3], [4], [9, 9]]
+
+
+def test_api_servers_share_the_tokenizer_copies_of_the_pool(
+    text_renderers, monkeypatch
+):
+    pool = ft_encode_pool.get_encode_pool()
+    copies = []
+    deepcopy = hf_tokenizers.copy.deepcopy
+    monkeypatch.setattr(
+        hf_tokenizers.copy, "deepcopy", lambda x: copies.append(x) or deepcopy(x)
+    )
+    prompt = " ".join(f"w{i}" for i in range(50))
+    wrong = []
+
+    async def run(renderer, limits):
+        for _ in range(100):
+            results = await asyncio.gather(
+                *(encode(renderer, prompt, limit) for limit in limits)
+            )
+            sizes = [len(x["prompt_token_ids"]) for x in results]
+            wrong.extend(x for x in zip(sizes, limits) if x[0] != x[1])
+
+    threads = [
+        threading.Thread(
+            target=lambda r=r, k=k: asyncio.run(run(r, (k, k + 7, k + 20)))
+        )
+        for r, k in zip(text_renderers, (3, 5))
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not wrong
+    # One set, made at start-up, for both API servers.
+    assert text_renderers[0]._encode_tokenizer is text_renderers[1]._encode_tokenizer
+    assert len(pool._tokenizers) == 1
+    assert not copies
+
+
+@pytest.mark.parametrize(
+    "cpus, api_threads, expected", [(4, 1, 1), (4, 2, 2), (32, 2, 8), (88, 8, 16)]
+)
+def test_tokenizing_threads_follow_the_cpus(
+    ft_env, monkeypatch, cpus, api_threads, expected
+):
+    monkeypatch.setenv("VLLM_FT_ENCODE_THREADS", "")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(cpus)))
+    ft_config.configure_serving(serve_args(api_server_count=api_threads))
+    assert os.environ["VLLM_FT_ENCODE_THREADS"] == str(expected)
