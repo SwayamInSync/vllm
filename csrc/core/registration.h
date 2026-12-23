@@ -19,9 +19,21 @@
 
 // REGISTER_EXTENSION allows the shared library to be loaded and initialized
 // via python's import statement.
+#ifdef Py_GIL_DISABLED
+  #define REGISTER_EXTENSION_GIL_NOT_USED(m) \
+    PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED)
+#else
+  #define REGISTER_EXTENSION_GIL_NOT_USED(m) 0
+#endif
+
 #define REGISTER_EXTENSION(NAME)                                               \
   PyMODINIT_FUNC CONCAT(PyInit_, NAME)() {                                     \
     static struct PyModuleDef module = {PyModuleDef_HEAD_INIT,                 \
                                         STRINGIFY(NAME), nullptr, 0, nullptr}; \
-    return PyModule_Create(&module);                                           \
+    PyObject* m = PyModule_Create(&module);                                    \
+    if (m != nullptr && REGISTER_EXTENSION_GIL_NOT_USED(m) < 0) {              \
+      Py_DECREF(m);                                                            \
+      return nullptr;                                                          \
+    }                                                                          \
+    return m;                                                                  \
   }
