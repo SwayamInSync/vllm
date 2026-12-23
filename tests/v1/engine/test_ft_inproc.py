@@ -67,7 +67,6 @@ def pool():
     pool = object.__new__(aic._InprocEnginePool)
     pool._prehash_min_tokens = 64
     pool._prehash_pool = ThreadPoolExecutor(4)
-    pool._input_drain_max = 0
     yield pool
     pool._prehash_pool.shutdown()
 
@@ -171,20 +170,16 @@ def test_hashing_error_reaches_the_step_thread(pool):
         drain_until(pool, eng, lambda: False, timeout=5)
 
 
-@pytest.fixture(params=[False, True], ids=["least_loaded", "coordinated"])
-def routing_pool(request, monkeypatch):
+@pytest.fixture
+def routing_pool(monkeypatch):
     monkeypatch.setattr(aic._InprocEnginePool, "start", lambda self: None)
     pool = object.__new__(aic._InprocEnginePool)
     pool._engines = [aic._Engine(i, FakeCore(None)) for i in range(2)]
-    pool._engines[1].inflight = pool._engines[1].route_work = 100
+    pool._engines[1].inflight = 100
     pool._route_lock = threading.Lock()
-    pool.coordinated_routing = request.param
-    pool._frontend_backlog_weight = pool._next_engine = 0
     pool._owner_submitted = {0: 0}
     pool._prehash_pool = None
     pool._req_engine, pool._req_owner = {}, {}
-    pool._req_remaining_work, pool._req_prompt_work = {}, {}
-    pool._req_enqueued, pool._req_prompt_accounted = set(), set()
     return pool
 
 
