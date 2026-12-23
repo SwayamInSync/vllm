@@ -32,7 +32,9 @@ from vllm.device_allocator import cumem
 from vllm.entrypoints.openai.api_server import create_server_socket
 from vllm.entrypoints.openai.ft_threaded_api_server import _make_worker_sockets
 from vllm.entrypoints.serve.instrumentator import metrics as http_metrics
-from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal import MULTIMODAL_REGISTRY, ft_shared
+from vllm.multimodal.inputs import MultiModalFieldConfig
+from vllm.multimodal.processing import BaseMultiModalProcessor, TimingContext
 from vllm.renderers import ft_encode_pool
 from vllm.renderers.base import BaseRenderer
 from vllm.renderers.hf import HfRenderer
@@ -1362,10 +1364,172 @@ def test_api_servers_share_the_tokenizer_copies_of_the_pool(
 @pytest.mark.parametrize(
     "cpus, api_threads, expected", [(4, 1, 1), (4, 2, 2), (32, 2, 8), (88, 8, 16)]
 )
-def test_tokenizing_threads_follow_the_cpus(
+def test_defaults_of_the_shared_threads(
     ft_env, monkeypatch, cpus, api_threads, expected
 ):
     monkeypatch.setenv("VLLM_FT_ENCODE_THREADS", "")
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(cpus)))
+    monkeypatch.setenv("VLLM_FT_MM_THREADS", "")
     ft_config.configure_serving(serve_args(api_server_count=api_threads))
     assert os.environ["VLLM_FT_ENCODE_THREADS"] == str(expected)
+    assert os.environ["VLLM_FT_MM_THREADS"] == str(api_threads)
+
+
+GIB = 1 << 30
+
+
+class ValueProcessor(BaseMultiModalProcessor):
+    """Images are numbers; preparing number n gives a tensor of four n's."""
+
+    def __init__(self, cache, while_preparing=lambda items: None):
+        self.cache = cache
+        self.while_preparing = while_preparing
+        self.info = SimpleNamespace(
+            model_id="m", parse_mm_data=lambda data, validate: data
+        )
+
+    def _get_hf_mm_data(self, mm_items):
+        return {}, {}
+
+    def _apply_hf_processor_main(self, prompt, mm_items, **kwargs):
+        self.while_preparing(mm_items["image"])
+        rows = [torch.full((4,), float(n)) for n in mm_items["image"]]
+        return [], {"pixels": torch.stack(rows)} if rows else {}, True
+
+    def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
+        return {"pixels": MultiModalFieldConfig.batched("image")}
+
+    def _get_prompt_updates(self, *args):
+        raise NotImplementedError
+
+    def _get_mm_prompt_updates(self, mm_items, hf_processor_mm_kwargs, mm_kwargs):
+        return {"image": [[] for _ in mm_items["image"]]}
+
+    def prepare(self, *numbers):
+        inputs = SimpleNamespace(
+            prompt="",
+            mm_data_items={"image": list(numbers)},
+            hf_processor_mm_kwargs={},
+            tokenization_kwargs={},
+            get_mm_hashes=lambda model_id: {"image": [f"h{n}" for n in numbers]},
+        )
+        timing = TimingContext(enabled=False)
+        _, info, _ = self._cached_apply_hf_processor(inputs, timing)
+        return [int(x["pixels"].data[0]) for x in info.kwargs["image"]]
+
+
+def image_config(items, model="m"):
+    """A model whose cache has room for so many prepared images, of 16 bytes."""
+    mm_config = SimpleNamespace(mm_processor_cache_gb=(16 * items + 8) / GIB)
+    names = "revision tokenizer tokenizer_revision tokenizer_mode trust_remote_code"
+    return SimpleNamespace(
+        model=model,
+        **dict.fromkeys(names.split()),
+        max_model_len=100,
+        dtype=torch.float16,
+        hf_overrides={},
+        get_multimodal_config=lambda: mm_config,
+    )
+
+
+def test_an_image_evicted_while_another_is_prepared_is_still_used():
+    cache = ft_shared.ThreadSafeProcessorCache(image_config(items=2))
+    ValueProcessor(cache).prepare(1)
+
+    def other_request(items):
+        ValueProcessor(cache).prepare(7, 8)
+        assert not cache.is_cached_item("h1")
+
+    assert ValueProcessor(cache, other_request).prepare(1, 2) == [1, 2]
+
+
+def test_an_image_is_not_evicted_between_finding_and_taking_it(monkeypatch):
+    cache = ft_shared.ThreadSafeProcessorCache(image_config(items=2))
+    ValueProcessor(cache).prepare(1)
+    is_cached = cache.is_cached
+    other = threading.Thread(target=ValueProcessor(cache).prepare, args=(7, 8))
+
+    def other_request_comes(hashes):
+        found = is_cached(hashes)
+        monkeypatch.setattr(cache, "is_cached", is_cached)
+        other.start()
+        other.join(0.3)
+        return found
+
+    monkeypatch.setattr(cache, "is_cached", other_request_comes)
+    assert ValueProcessor(cache).prepare(1, 2) == [1, 2]
+    other.join()
+
+
+def test_many_threads_use_one_small_image_cache():
+    cache = ft_shared.ThreadSafeProcessorCache(image_config(items=3))
+    processor = ValueProcessor(cache, lambda items: time.sleep(0))
+
+    def run(seed):
+        rng = np.random.default_rng(seed)
+        requests = [rng.choice(9, 2, replace=False).tolist() for _ in range(400)]
+        return [(x, y) for x in requests if (y := processor.prepare(*x)) != x]
+
+    with ThreadPoolExecutor(8) as threads:
+        wrong = [x for result in threads.map(run, range(8)) for x in result]
+    assert not wrong
+    assert len(cache._cache) <= 3
+    assert set(cache._cache.order) == set(cache._cache.cache)
+    assert cache.make_stats().total == 8 * 400 * 2
+
+
+def test_an_image_larger_than_the_cache_does_not_block_the_next_ones(monkeypatch):
+    cache = ft_shared.ThreadSafeProcessorCache(image_config(items=2))
+    processor = ValueProcessor(cache)
+    with monkeypatch.context() as patch, pytest.raises(ValueError, match="too large"):
+        patch.setattr(cache._cache, "getsizeof", lambda value: 1000)
+        processor.prepare(1)
+    with ThreadPoolExecutor(1) as thread:
+        later = thread.submit(lambda: [processor.prepare(n) for n in range(2, 7)])
+        try:
+            assert later.result(timeout=10) == [[2], [3], [4], [5], [6]]
+        finally:
+            cache._cache._LRUCache__order.pop("h1", None)  # ends an endless eviction
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_a_shared_processor_is_warmed_up_once(monkeypatch, shared):
+    monkeypatch.setenv("VLLM_FT_INPROC", "1")
+    monkeypatch.setenv("VLLM_FT_MM_THREADS", "0")
+    warmed = []
+    monkeypatch.setattr(
+        BaseRenderer, "_warmup_mm_processor", lambda _, x, log_prefix: warmed.append(x)
+    )
+    monkeypatch.setattr(BaseRenderer, "__abstractmethods__", frozenset())
+    processors = [ValueProcessor(None) for _ in range(1 if shared else 3)]
+    for i in range(3):
+        renderer = object.__new__(BaseRenderer)
+        renderer.mm_processor = processors[i % len(processors)]
+        renderer._readonly_mm_processor = renderer._mm_cache_stats = None
+        renderer.render_chat = lambda *args: None
+        renderer.warmup(None)
+    assert warmed == processors
+
+
+def test_api_servers_share_one_image_processor(monkeypatch):
+    monkeypatch.setattr(ft_shared, "_executor", None)
+    monkeypatch.setattr(ft_shared, "_processors", {})
+    monkeypatch.setenv("VLLM_FT_API_THREADS", "4")
+    monkeypatch.setenv("VLLM_FT_MM_THREADS", "2")
+    monkeypatch.setenv("VLLM_FT_INPROC", "0")
+    assert ft_shared.get_mm_executor() is None
+    monkeypatch.setenv("VLLM_FT_INPROC", "1")
+    threads = ft_shared.get_mm_executor()
+    assert threads is ft_shared.get_mm_executor()
+
+    def share(config):
+        return ft_shared.share_processor(
+            config, word_tokenizer(), lambda _, cache: ValueProcessor(cache)
+        )
+
+    first, second = share(image_config(3)), share(image_config(3))
+    # Equal settings of another API server; the config objects differ.
+    assert first is second
+    assert share(image_config(3, model="other")) is not first
+    one = image_config(3).get_multimodal_config().mm_processor_cache_gb * GIB
+    assert first.cache._cache.capacity == 4 * one

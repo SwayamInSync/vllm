@@ -51,11 +51,15 @@ from .inputs import ProcessorInputs
 if TYPE_CHECKING:
     from transformers.feature_extraction_utils import BatchFeature
 
-    from ..cache import BaseMultiModalProcessorCache
+    from ..cache import (
+        BaseMultiModalProcessorCache,
+        MultiModalProcessorCacheInItem,
+    )
 else:
     BatchFeature = object
 
     BaseMultiModalProcessorCache = object
+    MultiModalProcessorCacheInItem = object
 
 logger = init_logger(__name__)
 
@@ -1351,6 +1355,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         mm_is_cached: MultiModalIsCached,
         mm_missing_kwargs: MultiModalKwargsItems,
         mm_missing_prompt_updates: MultiModalPromptUpdates,
+        mm_held_items: Mapping[str, MultiModalProcessorCacheInItem],
     ) -> tuple[MultiModalKwargsOptionalItems, MultiModalPromptUpdates]:
         # Need to touch all mm hashes before update to avoid hash in updated
         # list evict during update
@@ -1378,7 +1383,8 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
                     item = missing_kwargs_item, missing_updates_item
                 else:
-                    item = None
+                    # Stored again if another thread has evicted it since.
+                    item = mm_held_items[item_hash]
 
                 kwargs, updates = cache.get_and_update_item(item, item_hash)
 
@@ -1456,12 +1462,17 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         with timing_ctx.record("get_mm_hashes"):
             mm_hashes = inputs.get_mm_hashes(self.info.model_id)
 
-        with timing_ctx.record("get_cache_missing_items"):
+        with timing_ctx.record("get_cache_missing_items"), cache.lock:
             mm_is_cached, mm_missing_data_items = self._get_cache_missing_items(
                 cache=cache,
                 mm_data_items=inputs.mm_data_items,
                 mm_hashes=mm_hashes,
             )
+            mm_held_items = {
+                item_hash: cache.peek_item(item_hash)
+                for hashes in mm_hashes.values()
+                for item_hash in hashes
+            }
 
         # NOTE: `prompt` does not correspond to `mm_missing_data_items`,
         # so we can't apply prompt updates until the new multimodal
@@ -1499,6 +1510,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
                 mm_is_cached=mm_is_cached,
                 mm_missing_kwargs=mm_missing_kwargs,
                 mm_missing_prompt_updates=mm_missing_prompt_updates,
+                mm_held_items=mm_held_items,
             )
 
         mm_info = MultiModalProcessingInfo(

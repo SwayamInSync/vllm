@@ -96,6 +96,8 @@ def configure_serving(args: argparse.Namespace) -> None:
         "VLLM_FT_THREADED_OUTPUT": "1" if threaded_output else "0",
         "VLLM_FT_OUTPUT_THREADS": str(output_threads),
         "VLLM_FT_ENCODE_THREADS": str(encode_threads),
+        # As many as without sharing. More only sent larger groups to a busy GPU.
+        "VLLM_FT_MM_THREADS": str(api_threads),
         "VLLM_FT_TOKENIZER_THREADLOCAL": "1",
         "VLLM_FT_IMMORTALIZE": "1",
         "VLLM_FT_MODEL_THREAD": "0" if _uses_speculation(args) else "1",
