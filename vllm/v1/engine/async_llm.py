@@ -1110,13 +1110,9 @@ class AsyncLLM(EngineClient):
         # per-engine worker profilers in ONE process. torch/Kineto keeps a
         # process-global profiling session, so those torch profilers cannot
         # coexist (the second to start fails with "Can't disable Kineto
-        # profiler when it's not running"). VLLM_FT_PROFILE_FRONTEND_ONLY=1
-        # collects only the AsyncLLM (frontend) CPU trace, which under
-        # free-threading captures every thread in the process (event loop +
-        # frontend shard threads + engine step threads' CPU-side ops).
+        # profiler when it's not running").
         # VLLM_FT_PROFILE_PROCESS_WIDE=1 uses that single AsyncLLM-owned
         # session for both CPU and CUDA activity across all in-process engines.
-        _frontend_only = os.environ.get("VLLM_FT_PROFILE_FRONTEND_ONLY", "0") == "1"
         _process_wide = (
             os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
         )
@@ -1124,14 +1120,12 @@ class AsyncLLM(EngineClient):
             await self._control_process_wide_profile(start=True)
             return
         coros = []
-        if not (_frontend_only or _process_wide):
-            coros.append(self.engine_core.profile_async(True, profile_prefix))
+        coros.append(self.engine_core.profile_async(True, profile_prefix))
         if self.profiler is not None:
             coros.append(asyncio.to_thread(self.profiler.start))
         await asyncio.gather(*coros)
 
     async def stop_profile(self) -> None:
-        _frontend_only = os.environ.get("VLLM_FT_PROFILE_FRONTEND_ONLY", "0") == "1"
         _process_wide = (
             os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
         )
@@ -1139,8 +1133,7 @@ class AsyncLLM(EngineClient):
             await self._control_process_wide_profile(start=False)
             return
         coros = []
-        if not (_frontend_only or _process_wide):
-            coros.append(self.engine_core.profile_async(False))
+        coros.append(self.engine_core.profile_async(False))
         if self.profiler is not None:
             coros.append(asyncio.to_thread(self.profiler.stop))
         await asyncio.gather(*coros)
