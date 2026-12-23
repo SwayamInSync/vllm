@@ -13,6 +13,7 @@ import pytest
 
 from vllm import ft_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -370,3 +371,20 @@ def test_no_change_when_disabled_or_gil_on(ft_env, monkeypatch):
 def test_speculation_keeps_the_model_on_the_step_thread(ft_env):
     ft_config.configure_serving(serve_args(speculative_config={"method": "ngram"}))
     assert ft_env()["MODEL_THREAD"] == "0"
+
+
+@pytest.mark.parametrize("engines,cache", [(1, "lru"), (2, "processor_only")])
+def test_image_cache_mode_counts_inproc_engines(monkeypatch, engines, cache):
+    monkeypatch.setenv("VLLM_FT_INPROC_ENGINES", str(engines))
+    monkeypatch.setattr(
+        MULTIMODAL_REGISTRY, "supports_multimodal_inputs", lambda config: True
+    )
+    mm = SimpleNamespace(mm_processor_cache_gb=4, mm_processor_cache_type="lru")
+    parallel = SimpleNamespace(
+        _api_process_count=1, data_parallel_size=1, data_parallel_external_lb=False
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(get_multimodal_config=lambda: mm),
+        parallel_config=parallel,
+    )
+    assert MULTIMODAL_REGISTRY._get_cache_type(config) == cache
