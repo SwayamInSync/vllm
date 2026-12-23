@@ -141,6 +141,9 @@ class _Engine:
         self.input_q: queue.Queue = queue.Queue()
         self.thread: threading.Thread | None = None
         self.inflight = 0  # requests routed here and not yet finished
+        self.route_work = 0
+        self.frontend_backlog = 0
+        self.max_frontend_backlog = 0
         self.submitted = 0
         # Requests being hashed off-thread, with the messages that arrived for
         # them meanwhile. Touched only by the step thread.
@@ -160,6 +163,24 @@ class _InprocEnginePool:
     ):
         num_engines = int(os.environ.get("VLLM_FT_INPROC_ENGINES", "1") or "1")
         num_engines = max(1, num_engines)
+        self.coordinated_routing = os.environ.get("VLLM_FT_COORD_ROUTING", "0") == "1"
+        self._input_drain_max = int(
+            os.environ.get("VLLM_FT_INPUT_DRAIN_MAX", "0") or "0"
+        )
+        if self._input_drain_max < 0:
+            raise ValueError("VLLM_FT_INPUT_DRAIN_MAX must be non-negative")
+        self._frontend_backlog_weight = float(
+            os.environ.get("VLLM_FT_FRONTEND_BACKLOG_WEIGHT", "1") or "1"
+        )
+        if self._frontend_backlog_weight < 0:
+            raise ValueError("VLLM_FT_FRONTEND_BACKLOG_WEIGHT must be non-negative")
+        logger.info(
+            "FT coordination controls: routing=%s input_drain_max=%d "
+            "frontend_backlog_weight=%g",
+            self.coordinated_routing,
+            self._input_drain_max,
+            self._frontend_backlog_weight,
+        )
         if num_engines > 1:
             apply_forward_context_tls_patch()
 
@@ -190,7 +211,12 @@ class _InprocEnginePool:
         self._admin_lock = threading.Lock()
         self._req_engine: dict[str, int] = {}
         self._req_owner: dict[str, int] = {}
+        self._req_enqueued: set[str] = set()
+        self._req_remaining_work: dict[str, int] = {}
+        self._req_prompt_work: dict[str, int] = {}
+        self._req_prompt_accounted: set[str] = set()
         self._owner_submitted = {index: 0 for index in range(expected_clients)}
+        self._next_engine = 0
         self._supported_tasks: tuple | None = None
         self._started = False
         self._closed = False
@@ -305,6 +331,7 @@ class _InprocEnginePool:
 
     def _drain_input(self, eng: _Engine, block: bool) -> None:
         first = True
+        drained = 0
         while True:
             try:
                 with trace_span("FT await input reference", "ipc_wait"):
@@ -318,6 +345,9 @@ class _InprocEnginePool:
             if kind is None:
                 return
             self._handle_input(eng, kind, payload)
+            drained += 1
+            if self._input_drain_max and drained >= self._input_drain_max:
+                return
 
     def _handle_input(self, eng: _Engine, kind: str, payload: Any) -> None:
         if kind == _HASHING:
@@ -386,6 +416,29 @@ class _InprocEnginePool:
             req = exc
         eng.input_q.put((_HASHED, (request, req)))
 
+    @staticmethod
+    def _estimate_request_work(request) -> tuple[int, int]:
+        prompt_token_ids = getattr(request, "prompt_token_ids", None)
+        if prompt_token_ids is not None:
+            prompt_tokens = len(prompt_token_ids)
+        else:
+            prompt_embeds = getattr(request, "prompt_embeds", None)
+            prompt_tokens = (
+                int(prompt_embeds.shape[0])
+                if prompt_embeds is not None and prompt_embeds.ndim
+                else 0
+            )
+        sampling_params = getattr(request, "sampling_params", None)
+        output_tokens = getattr(sampling_params, "max_tokens", None)
+        if not isinstance(output_tokens, int) or output_tokens < 1:
+            output_tokens = 1
+        return max(1, prompt_tokens + output_tokens), prompt_tokens
+
+    def _engine_score(self, eng: _Engine) -> float:
+        return (
+            float(eng.route_work) + self._frontend_backlog_weight * eng.frontend_backlog
+        )
+
     def _select_engine_locked(self, request) -> _Engine:
         # The request's own choice wins, as in DPLBAsyncMPClient.
         if (index := request.data_parallel_rank) is None:
@@ -394,7 +447,107 @@ class _InprocEnginePool:
             )
         if index is not None:
             return self._engines[index]
-        return min(self._engines, key=lambda item: item.inflight)
+        if not self.coordinated_routing:
+            return min(self._engines, key=lambda item: item.inflight)
+        scores = [self._engine_score(eng) for eng in self._engines]
+        minimum = min(scores)
+        count = len(self._engines)
+        for offset in range(count):
+            index = (self._next_engine + offset) % count
+            if scores[index] == minimum:
+                self._next_engine = (index + 1) % count
+                return self._engines[index]
+        raise AssertionError("no engine selected")
+
+    def _reserve_new_locked(self, request, owner: int, eng: _Engine) -> None:
+        request_id = request.request_id
+        work, prompt_work = self._estimate_request_work(request)
+        eng.inflight += 1
+        eng.route_work += work
+        eng.submitted += 1
+        self._req_engine[request_id] = eng.index
+        self._req_owner[request_id] = owner
+        self._req_remaining_work[request_id] = work
+        self._req_prompt_work[request_id] = prompt_work
+        self._owner_submitted[owner] += 1
+        request.client_index = owner
+
+    def reserve_request(self, request, owner: int) -> tuple[int, bool]:
+        if not self.coordinated_routing:
+            raise RuntimeError("coordinated routing is disabled")
+        with self._route_lock:
+            request_id = request.request_id
+            existing_engine = self._req_engine.get(request_id)
+            if existing_engine is not None:
+                existing_owner = self._req_owner[request_id]
+                if existing_owner != owner:
+                    raise ValueError(
+                        f"request {request_id!r} belongs to frontend "
+                        f"{existing_owner}, not {owner}"
+                    )
+                return existing_engine, False
+            eng = self._select_engine_locked(request)
+            self._reserve_new_locked(request, owner, eng)
+            return eng.index, True
+
+    def cancel_reservation(
+        self,
+        request_id: str,
+        owner: int,
+        engine_index: int,
+    ) -> None:
+        with self._route_lock:
+            if request_id in self._req_enqueued:
+                raise RuntimeError(f"cannot cancel enqueued request {request_id!r}")
+            if (
+                self._req_owner.get(request_id) != owner
+                or self._req_engine.get(request_id) != engine_index
+            ):
+                raise RuntimeError(f"request {request_id!r} reservation does not match")
+            eng = self._engines[engine_index]
+            remaining = self._req_remaining_work.pop(request_id)
+            eng.inflight -= 1
+            eng.route_work -= remaining
+            eng.submitted -= 1
+            self._owner_submitted[owner] -= 1
+            self._req_engine.pop(request_id)
+            self._req_owner.pop(request_id)
+            self._req_prompt_work.pop(request_id, None)
+            self._req_prompt_accounted.discard(request_id)
+
+    def _account_output_work_locked(
+        self,
+        eng: _Engine,
+        outputs: EngineCoreOutputs,
+    ) -> None:
+        for output in outputs.outputs:
+            request_id = output.request_id
+            remaining = self._req_remaining_work.get(request_id)
+            if remaining is None:
+                continue
+            completed_work = len(getattr(output, "new_token_ids", ()))
+            if request_id not in self._req_prompt_accounted:
+                completed_work += self._req_prompt_work.pop(request_id, 0)
+                self._req_prompt_accounted.add(request_id)
+            completed_work = min(completed_work, remaining)
+            self._req_remaining_work[request_id] = remaining - completed_work
+            eng.route_work -= completed_work
+
+    def outputs_processed(self, engine_index: int, output_count: int) -> None:
+        if (
+            not self.coordinated_routing
+            or self._frontend_backlog_weight == 0
+            or output_count == 0
+        ):
+            return
+        with self._route_lock:
+            eng = self._engines[engine_index]
+            if output_count > eng.frontend_backlog:
+                raise RuntimeError(
+                    f"engine {engine_index} processed {output_count} outputs "
+                    f"with backlog {eng.frontend_backlog}"
+                )
+            eng.frontend_backlog -= output_count
 
     def _dispatch_outputs(
         self,
@@ -428,10 +581,27 @@ class _InprocEnginePool:
                             f"engine={route_engine}; got frontend={owner}, "
                             f"engine={eng.index}"
                         )
+                if self.coordinated_routing:
+                    self._account_output_work_locked(eng, outputs)
                 for request_id in finished_ids:
+                    remaining = self._req_remaining_work.pop(request_id, 0)
+                    eng.route_work -= remaining
                     self._req_owner.pop(request_id)
                     self._req_engine.pop(request_id)
+                    self._req_enqueued.discard(request_id)
+                    self._req_prompt_work.pop(request_id, None)
+                    self._req_prompt_accounted.discard(request_id)
                     eng.inflight -= 1
+                if (
+                    self.coordinated_routing
+                    and self._frontend_backlog_weight > 0
+                    and client.sharded_frontend
+                ):
+                    eng.frontend_backlog += len(outputs.outputs)
+                    eng.max_frontend_backlog = max(
+                        eng.max_frontend_backlog,
+                        eng.frontend_backlog,
+                    )
 
             outputs.engine_index = eng.index
             client._deliver(eng.index, outputs)
@@ -458,6 +628,9 @@ class _InprocEnginePool:
         for eng in self._engines:
             if eng.exc is not None:
                 raise eng.exc
+        if self.coordinated_routing:
+            self._submit_coordinated(request, owner, engine_index)
+            return
         with trace_span("FT route request reference", "ft_handoff") as route_span:
             with self._route_lock:
                 request_id = request.request_id
@@ -509,6 +682,69 @@ class _InprocEnginePool:
             if enqueue_span:
                 enqueue_span.finish_timing()
                 enqueue_span.add_arg("request_id", request_id)
+                enqueue_span.add_arg("engine_index", eng.index)
+
+    def _submit_coordinated(
+        self,
+        request,
+        owner: int,
+        engine_index: int | None,
+    ) -> None:
+        with trace_span("FT route request reference", "ft_handoff") as route_span:
+            with self._route_lock:
+                request_id = request.request_id
+                existing_engine = self._req_engine.get(request_id)
+                if existing_engine is None:
+                    eng = (
+                        self._engines[engine_index]
+                        if engine_index is not None
+                        else self._select_engine_locked(request)
+                    )
+                    self._reserve_new_locked(request, owner, eng)
+                else:
+                    existing_owner = self._req_owner[request_id]
+                    if existing_owner != owner:
+                        raise ValueError(
+                            f"request {request_id!r} belongs to frontend "
+                            f"{existing_owner}, not {owner}"
+                        )
+                    if engine_index is not None and engine_index != existing_engine:
+                        raise ValueError(
+                            f"request {request_id!r} continuation changed "
+                            f"engine from {existing_engine} to {engine_index}"
+                        )
+                    eng = self._engines[existing_engine]
+                    request.client_index = owner
+
+                continuation = request_id in self._req_enqueued
+                if continuation:
+                    work, prompt_work = self._estimate_request_work(request)
+                    self._req_remaining_work[request_id] += work
+                    self._req_prompt_work[request_id] = (
+                        self._req_prompt_work.get(request_id, 0) + prompt_work
+                    )
+                    self._req_prompt_accounted.discard(request_id)
+                    eng.route_work += work
+                else:
+                    self._req_enqueued.add(request_id)
+                score = self._engine_score(eng)
+                inflight = eng.inflight
+                backlog = eng.frontend_backlog
+            if route_span:
+                route_span.finish_timing()
+                route_span.add_arg("engine_index", eng.index)
+                route_span.add_arg("continuation", continuation)
+                route_span.add_arg("route_score", score)
+                route_span.add_arg("engine_inflight", inflight)
+                route_span.add_arg("frontend_backlog", backlog)
+        with trace_span("FT enqueue request reference", "ft_handoff") as enqueue_span:
+            if continuation:
+                eng.input_q.put((_ADD, request))
+            else:
+                self._enqueue_add(eng, request)
+            if enqueue_span:
+                enqueue_span.finish_timing()
+                enqueue_span.add_arg("request_id", request.request_id)
                 enqueue_span.add_arg("engine_index", eng.index)
 
     def pick_engine(self, request) -> int:
@@ -588,7 +824,10 @@ class _InprocEnginePool:
             {
                 eng.index: {
                     "submitted": eng.submitted,
+                    "max_frontend_backlog": eng.max_frontend_backlog,
                     "final_inflight": eng.inflight,
+                    "final_route_work": eng.route_work,
+                    "final_frontend_backlog": eng.frontend_backlog,
                 }
                 for eng in self._engines
             },
@@ -715,6 +954,10 @@ class AsyncInprocClient:
     def sharded_frontend(self) -> bool:
         return self._sharded_frontend
 
+    @property
+    def coordinated_routing(self) -> bool:
+        return self._pool.coordinated_routing
+
     def _ensure_started(self) -> None:
         if self._started:
             return
@@ -764,6 +1007,20 @@ class AsyncInprocClient:
     def pick_engine(self, request) -> int:
         return self._pool.pick_engine(request)
 
+    def reserve_request_engine(self, request) -> tuple[int, bool]:
+        return self._pool.reserve_request(request, self.client_index)
+
+    def cancel_request_reservation(
+        self,
+        request_id: str,
+        engine_index: int,
+    ) -> None:
+        self._pool.cancel_reservation(
+            request_id,
+            self.client_index,
+            engine_index,
+        )
+
     def get_request_engine(self, request_id: str) -> int | None:
         return self._pool.request_engine(self.client_index, request_id)
 
@@ -784,6 +1041,9 @@ class AsyncInprocClient:
         if isinstance(item, BaseException):
             raise item
         return item
+
+    def outputs_processed(self, engine_index: int, output_count: int) -> None:
+        self._pool.outputs_processed(engine_index, output_count)
 
     async def abort_requests_async(self, request_ids) -> None:
         if not request_ids:
