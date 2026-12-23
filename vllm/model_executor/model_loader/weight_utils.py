@@ -59,13 +59,6 @@ try:
 except ImportError:
     gguf = PlaceholderModule("gguf")
 
-try:
-    from fastsafetensors import SafeTensorsFileLoader, SingleGroup
-except ImportError:
-    fastsafetensors = PlaceholderModule("fastsafetensors")
-    SafeTensorsFileLoader = fastsafetensors.placeholder_attr("SafeTensorsFileLoader")
-    SingleGroup = fastsafetensors.placeholder_attr("SingleGroup")
-
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 
 logger = init_logger(__name__)
@@ -1094,6 +1087,16 @@ def runai_safetensors_weights_iterator(
             yield name, tensor.clone()
 
 
+def _fastsafetensors_api():
+    try:
+        from fastsafetensors import SafeTensorsFileLoader, SingleGroup
+    except ImportError:
+        placeholder = PlaceholderModule("fastsafetensors")
+        SafeTensorsFileLoader = placeholder.placeholder_attr("SafeTensorsFileLoader")
+        SingleGroup = placeholder.placeholder_attr("SingleGroup")
+    return SafeTensorsFileLoader, SingleGroup
+
+
 def _init_fastsafetensors_loader(
     pg: "torch.distributed.ProcessGroup",
     device: torch.device,
@@ -1101,6 +1104,7 @@ def _init_fastsafetensors_loader(
     *,
     nogds: bool = False,
 ):
+    SafeTensorsFileLoader, _ = _fastsafetensors_api()
     loader = SafeTensorsFileLoader(pg, device, nogds=nogds)
     rank_file_map = {i: [f] for i, f in enumerate(f_list)}
     loader.add_filenames(rank_file_map)
@@ -1116,6 +1120,7 @@ def fastsafetensors_weights_iterator(
     if torch.distributed.is_initialized():
         pg = torch.distributed.group.WORLD
     else:
+        _, SingleGroup = _fastsafetensors_api()
         pg = SingleGroup()
 
     device = torch.device(f"cuda:{current_platform.current_device()}")
