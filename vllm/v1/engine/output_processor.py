@@ -145,7 +145,13 @@ class RequestOutputCollector:
         if loop is None:
             self.ready.set()
         else:
-            loop.call_soon_threadsafe(self.ready.set)
+            loop.call_soon_threadsafe(self._set_ready_if_pending)
+
+    def _set_ready_if_pending(self) -> None:
+        # Runs on the loop thread after put(); get_nowait() may already have
+        # taken the output, and a stale set would make get() spin the loop.
+        if self.output is not None:
+            self.ready.set()
 
     async def get(self) -> RequestOutput | PoolingRequestOutput:
         """Get operation blocks on put event."""
@@ -157,6 +163,8 @@ class RequestOutputCollector:
                     self.ready.clear()
             if output is not None:
                 break
+            if self._loop is not None:
+                self.ready.clear()
             await self.ready.wait()
         if isinstance(output, Exception):
             raise output
