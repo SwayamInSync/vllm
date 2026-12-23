@@ -83,7 +83,7 @@ class ShardedOutputProcessor:
         """
         idx = self._client.get_request_engine(request.request_id)
         if idx is None:
-            idx = self._client.pick_engine()
+            idx = self._client.pick_engine(request)
         with self._shard_locks[idx]:
             self.shards[idx].add_request(
                 request, prompt, parent_req, index, queue
