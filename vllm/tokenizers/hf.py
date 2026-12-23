@@ -50,15 +50,15 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
     # Free-threaded fast path (gated, default-off): when a small fixed set of
     # long-lived worker threads drives detokenization (the FT sharded frontend
     # and the serialization pool), routing every public call through a shared
-    # ``queue.Queue`` costs a blocking ``get_nowait``/``put`` pair per call --
-    # the ``put`` re-acquires the queue's ``not_full`` condition and issues a
-    # ``notify()`` on every token. Profiling the FT frontend showed this pool
-    # ``put`` as the single hottest raw line on the shard threads. Under
-    # free-threading we can instead give each thread its own private tokenizer
-    # copy (``threading.local``) and never touch the shared queue at all. This
-    # trades one deep-copied tokenizer per calling thread (bounded by the fixed
-    # worker-thread count) for zero cross-thread synchronization. Off by default;
-    # when unset the shared-pool behaviour below is preserved exactly.
+    # ``queue.Queue`` uses a mutex-protected ``get_nowait``/``put`` pair. The
+    # unbounded put cannot block on capacity, but it still acquires the mutex and
+    # issues a condition notify. Profiling found this put was the hottest raw
+    # line on the shard threads. Under free-threading, give each thread a private
+    # tokenizer copy (``threading.local``) and avoid the shared queue. Each copy
+    # is retained for that thread's lifetime, plus the original pool copies.
+    # The measured worker set is fixed; generic use has no global copy cap.
+    # Copies can become stale if the wrapped tokenizer is mutated after first use.
+    # Off by default; when unset the shared-pool behaviour is preserved exactly.
     _use_threadlocal = (
         int(os.environ.get("VLLM_FT_TOKENIZER_THREADLOCAL", "0") or "0") > 0
     )
