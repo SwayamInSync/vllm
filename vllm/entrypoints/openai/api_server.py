@@ -56,6 +56,7 @@ from vllm.entrypoints.utils import (
     log_version_and_model,
     process_lora_modules,
 )
+from vllm.ft_config import configure_serving
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.tasks import POOLING_TASKS, SupportedTask
@@ -724,6 +725,7 @@ if __name__ == "__main__":
     parser = make_arg_parser(parser)
     args = parser.parse_args()
     validate_parsed_serve_args(args)
+    configure_serving(args)
 
     ft_api_threads = int(os.getenv("VLLM_FT_API_THREADS", "1") or "1")
     if ft_api_threads > 1:

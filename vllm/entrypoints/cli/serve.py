@@ -17,6 +17,7 @@ from vllm.entrypoints.openai.dp_supervisor import (
     run_dp_supervisor,
 )
 from vllm.entrypoints.utils import VLLM_SUBCMD_PARSER_EPILOG
+from vllm.ft_config import configure_serving
 from vllm.logger import init_logger
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -42,20 +43,13 @@ Search by using: `--help=<ConfigGroup>` to explore options by section (e.g.,
 """
 
 
-def _validate_ft_frontend_mode(
-    api_server_count: int,
-    *,
-    multi_port: bool = False,
-    rust_frontend: bool = False,
-) -> None:
+def _validate_ft_frontend_mode(*, multi_port: bool, rust_frontend: bool) -> None:
     if os.environ.get("VLLM_FT_INPROC", "0") != "1":
         return
-    if api_server_count > 1 or multi_port or rust_frontend:
+    if multi_port or rust_frontend:
         raise ValueError(
-            "VLLM_FT_INPROC supports exactly one Python API process. "
-            "Multi-API, multi-port, and Rust frontend launch modes do not "
-            "share its local engines. Use --api-server-count 1 and scale "
-            "output processing with VLLM_FT_FRONTEND_SHARDS."
+            "VLLM_FT_INPROC keeps the engines in this process, so multi-port "
+            "and Rust frontend launch modes cannot reach them."
         )
 
 
@@ -69,6 +63,8 @@ class ServeSubcommand(CLISubcommand):
         # If model is specified in CLI (as positional arg), it takes precedence
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
+
+        configure_serving(args)
 
         if getattr(args, "grpc", False):
             from vllm.entrypoints.grpc_server import serve_grpc
@@ -155,7 +151,6 @@ class ServeSubcommand(CLISubcommand):
             args.api_server_count = 1
 
         _validate_ft_frontend_mode(
-            args.api_server_count,
             multi_port=is_multi_port,
             rust_frontend=bool(envs.VLLM_RUST_FRONTEND_PATH),
         )

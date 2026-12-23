@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Serving defaults for free-threaded Python.
+
+With the GIL off, ``vllm serve --data-parallel-size N --api-server-count M``
+runs N engines and M API frontends as threads of one process. Every option set
+here can be overridden through its environment variable, and
+``VLLM_FT_INPROC=0`` restores the process layout.
+"""
+
+import argparse
+import os
+import sys
+
+import vllm.envs as envs
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+def _unsupported(args: argparse.Namespace) -> str | None:
+    def is_set(name: str) -> bool:
+        return bool(getattr(args, name, None))
+
+    if is_set("headless") or is_set("grpc"):
+        return "--headless and --grpc need the process layout"
+    if (
+        is_set("data_parallel_external_lb")
+        or is_set("data_parallel_hybrid_lb")
+        or is_set("data_parallel_multi_port_external_lb")
+        or getattr(args, "data_parallel_rank", None) is not None
+        or getattr(args, "data_parallel_start_rank", None) is not None
+    ):
+        return "external, hybrid and multi-port load balancing need processes"
+    if (getattr(args, "tensor_parallel_size", None) or 1) > 1:
+        return "tensor parallelism is not supported in one process"
+    if (getattr(args, "pipeline_parallel_size", None) or 1) > 1:
+        return "pipeline parallelism is not supported in one process"
+    if (getattr(args, "nnodes", None) or 1) > 1:
+        return "multi-node serving needs processes"
+    if getattr(args, "distributed_executor_backend", None) not in (None, "uni"):
+        return "an explicit distributed executor backend was requested"
+    if is_set("enable_elastic_ep"):
+        return "elastic expert parallelism needs processes"
+    if envs.VLLM_RUST_FRONTEND_PATH:
+        return "the Rust frontend runs outside this process"
+    return None
+
+
+def configure_serving(args: argparse.Namespace) -> None:
+    """Select the in-process layout and its options. No-op when the GIL is on."""
+    if getattr(sys, "_is_gil_enabled", lambda: True)():
+        return
+    requested = os.environ.get("VLLM_FT_INPROC")
+    if requested not in (None, "", "1"):
+        return
+    if requested != "1" and (reason := _unsupported(args)):
+        logger.warning("Using the process layout on free-threaded Python: %s.", reason)
+        return
+
+    engines = int(
+        os.environ.get("VLLM_FT_INPROC_ENGINES")
+        or getattr(args, "data_parallel_size", None)
+        or 1
+    )
+    api_threads = int(
+        os.environ.get("VLLM_FT_API_THREADS")
+        or getattr(args, "api_server_count", None)
+        or engines
+    )
+    defaults = {
+        "VLLM_FT_INPROC": "1",
+        "VLLM_FT_INPROC_ENGINES": str(engines),
+        "VLLM_FT_API_THREADS": str(api_threads),
+        "VLLM_FT_FRONTEND_SHARDS": str(engines if engines > 1 else 0),
+        "VLLM_FT_TOKENIZER_THREADLOCAL": "1",
+        "VLLM_FT_IMMORTALIZE": "1",
+        "VLLM_FT_MODEL_THREAD": "0" if _uses_speculation(args) else "1",
+    }
+    for name, value in defaults.items():
+        if not os.environ.get(name):
+            os.environ[name] = value
+
+    args.data_parallel_size = 1
+    args.api_server_count = 1
+    if api_threads > 1 and not getattr(args, "disable_log_stats", True):
+        logger.warning(
+            "Engine statistics are not collected with several API threads; "
+            "continuing as with --disable-log-stats."
+        )
+        args.disable_log_stats = True
+    logger.info(
+        "Free-threaded serving: %s",
+        " ".join(f"{name[8:]}={os.environ[name]}" for name in defaults),
+    )
+
+
+def _uses_speculation(args: argparse.Namespace) -> bool:
+    return any(
+        getattr(args, name, None)
+        for name in ("speculative_config", "spec_method", "spec_model")
+    )
