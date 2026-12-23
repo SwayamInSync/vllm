@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import threading
 from collections import defaultdict
 from collections.abc import Mapping
@@ -279,10 +280,16 @@ class MultiModalRegistry:
             return None
 
         # Check if IPC caching is supported.
+        # In-process engines are not counted in data_parallel_size.
         parallel_config = vllm_config.parallel_config
-        is_ipc_supported = parallel_config._api_process_count == 1 and (
-            parallel_config.data_parallel_size == 1
-            or parallel_config.data_parallel_external_lb
+        num_inproc_engines = int(os.environ.get("VLLM_FT_INPROC_ENGINES") or 1)
+        is_ipc_supported = (
+            parallel_config._api_process_count == 1
+            and num_inproc_engines == 1
+            and (
+                parallel_config.data_parallel_size == 1
+                or parallel_config.data_parallel_external_lb
+            )
         )
 
         if not is_ipc_supported:
