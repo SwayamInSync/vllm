@@ -68,11 +68,16 @@ def configure_serving(args: argparse.Namespace) -> None:
         or getattr(args, "api_server_count", None)
         or engines
     )
+    # With several API threads the pool only adds CPU use.
+    threaded_output = api_threads == 1
+    output_threads = min(8, max(1, (os.cpu_count() or 1) // engines))
     defaults = {
         "VLLM_FT_INPROC": "1",
         "VLLM_FT_INPROC_ENGINES": str(engines),
         "VLLM_FT_API_THREADS": str(api_threads),
         "VLLM_FT_FRONTEND_SHARDS": str(engines if engines > 1 else 0),
+        "VLLM_FT_THREADED_OUTPUT": "1" if threaded_output else "0",
+        "VLLM_FT_OUTPUT_THREADS": str(output_threads),
         "VLLM_FT_TOKENIZER_THREADLOCAL": "1",
         "VLLM_FT_IMMORTALIZE": "1",
         "VLLM_FT_MODEL_THREAD": "0" if _uses_speculation(args) else "1",
