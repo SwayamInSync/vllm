@@ -808,8 +808,10 @@ class EngineCore:
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
-    def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
-        """Preprocess the request.
+    def preprocess_add_request(
+        self, request: EngineCoreRequest, req: Request | None = None
+    ) -> tuple[Request, int]:
+        """Preprocess the request. ``req`` is the Request if already built.
 
         This function could be directly used in input processing thread to allow
         request initialization running in parallel with Model forward
@@ -822,7 +824,8 @@ class EngineCore:
                 request.mm_features
             )
 
-        req = Request.from_engine_core_request(request, self.request_block_hasher)
+        if req is None:
+            req = Request.from_engine_core_request(request, self.request_block_hasher)
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For

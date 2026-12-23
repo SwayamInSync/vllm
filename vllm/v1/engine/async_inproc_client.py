@@ -48,6 +48,7 @@ import os
 import queue
 import threading
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any
 
@@ -58,12 +59,15 @@ from vllm.profiler.ipc_trace import trace_span
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
+from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
 # Input-queue message kinds.
 _ADD = "add"
 _ABORT = "abort"
+_HASHING = "hashing"
+_HASHED = "hashed"
 
 _FWD_CTX_PATCHED = False
 
@@ -137,6 +141,10 @@ class _Engine:
         self.input_q: queue.Queue = queue.Queue()
         self.thread: threading.Thread | None = None
         self.inflight = 0  # requests routed here and not yet finished
+        self.submitted = 0
+        # Requests being hashed off-thread, with the messages that arrived for
+        # them meanwhile. Touched only by the step thread.
+        self.hashing: dict[str, list[tuple[str, Any]]] = {}
         self.exc: BaseException | None = None
 
 
@@ -163,6 +171,18 @@ class _InprocEnginePool:
             )
             self._engines.append(_Engine(index, core))
 
+        self._prehash_min_tokens = int(
+            os.environ.get("VLLM_FT_PREHASH_MIN_TOKENS", "2048")
+        )
+        prehash_threads = int(
+            os.environ.get("VLLM_FT_PREHASH_THREADS", str(4 * num_engines))
+        )
+        self._prehash_pool = (
+            ThreadPoolExecutor(prehash_threads, thread_name_prefix="ft-prehash")
+            if prehash_threads > 0
+            else None
+        )
+
         self._clients: dict[int, AsyncInprocClient] = {}
         self._client_lock = threading.Lock()
         self._route_lock = threading.Lock()
@@ -170,9 +190,7 @@ class _InprocEnginePool:
         self._admin_lock = threading.Lock()
         self._req_engine: dict[str, int] = {}
         self._req_owner: dict[str, int] = {}
-        self._owner_submitted = {
-            index: 0 for index in range(expected_clients)
-        }
+        self._owner_submitted = {index: 0 for index in range(expected_clients)}
         self._supported_tasks: tuple | None = None
         self._started = False
         self._closed = False
@@ -181,19 +199,18 @@ class _InprocEnginePool:
     def num_engines(self) -> int:
         return len(self._engines)
 
-    def register_client(self, client: "AsyncInprocClient") -> None:
+    def register_client(self, client: AsyncInprocClient) -> None:
         index = client.client_index
         if not 0 <= index < self.expected_clients:
             raise ValueError(
-                f"frontend client index {index} is outside "
-                f"[0, {self.expected_clients})"
+                f"frontend client index {index} is outside [0, {self.expected_clients})"
             )
         with self._client_lock:
             if index in self._clients:
                 raise ValueError(f"frontend client index {index} is already registered")
             self._clients[index] = client
 
-    def unregister_client(self, client: "AsyncInprocClient") -> int:
+    def unregister_client(self, client: AsyncInprocClient) -> int:
         with self._client_lock:
             if self._clients.get(client.client_index) is client:
                 del self._clients[client.client_index]
@@ -227,8 +244,6 @@ class _InprocEnginePool:
 
     @staticmethod
     def _fix_async_output_thread(core: EngineCore, device_index: int) -> None:
-        from concurrent.futures import ThreadPoolExecutor
-
         executor = getattr(core, "model_executor", None)
         if executor is None:
             return
@@ -300,27 +315,76 @@ class _InprocEnginePool:
             except queue.Empty:
                 return
             first = False
-            if kind == _ADD:
-                with trace_span(
-                    "Core preprocess request", "core_schedule"
-                ) as preprocess_span:
-                    req, wave = eng.core.preprocess_add_request(payload)
-                    if preprocess_span:
-                        preprocess_span.finish_timing()
-                        preprocess_span.add_arg("request_id", req.request_id)
-                with trace_span(
-                    "Core admit request to scheduler", "core_schedule"
-                ) as span:
-                    eng.core.add_request(req, wave)
-                    if span:
-                        span.finish_timing()
-                        span.add_arg("request_id", req.request_id)
-                        span.add_arg("engine_index", eng.index)
-            elif kind == _ABORT:
-                if payload:
-                    eng.core.abort_requests(payload)
-            elif kind is None:
+            if kind is None:
                 return
+            self._handle_input(eng, kind, payload)
+
+    def _handle_input(self, eng: _Engine, kind: str, payload: Any) -> None:
+        if kind == _HASHING:
+            eng.hashing[payload] = []
+        elif kind == _HASHED:
+            request, req = payload
+            if isinstance(req, BaseException):
+                raise req
+            self._admit(eng, request, req)
+            for message in eng.hashing.pop(request.request_id):
+                self._handle_input(eng, *message)
+        elif kind == _ADD:
+            waiting = eng.hashing.get(payload.request_id)
+            if waiting is None:
+                self._admit(eng, payload)
+            else:
+                waiting.append((kind, payload))
+        elif kind == _ABORT:
+            ready = []
+            for request_id in payload:
+                waiting = eng.hashing.get(request_id)
+                if waiting is None:
+                    ready.append(request_id)
+                else:
+                    waiting.append((_ABORT, [request_id]))
+            if ready:
+                eng.core.abort_requests(ready)
+
+    @staticmethod
+    def _admit(eng: _Engine, request, req: Request | None = None) -> None:
+        with trace_span("Core preprocess request", "core_schedule") as span:
+            req, wave = eng.core.preprocess_add_request(request, req)
+            if span:
+                span.finish_timing()
+                span.add_arg("request_id", req.request_id)
+        with trace_span("Core admit request to scheduler", "core_schedule") as span:
+            eng.core.add_request(req, wave)
+            if span:
+                span.finish_timing()
+                span.add_arg("request_id", req.request_id)
+                span.add_arg("engine_index", eng.index)
+
+    def _enqueue_add(self, eng: _Engine, request) -> None:
+        """Queue a request, hashing a long prompt off the step thread first."""
+        tokens = request.prompt_token_ids
+        if (
+            self._prehash_pool is None
+            or eng.core.request_block_hasher is None
+            or request.mm_features
+            or tokens is None
+            or len(tokens) < self._prehash_min_tokens
+        ):
+            eng.input_q.put((_ADD, request))
+            return
+        eng.input_q.put((_HASHING, request.request_id))
+        self._prehash_pool.submit(self._prehash, eng, request)
+
+    @staticmethod
+    def _prehash(eng: _Engine, request) -> None:
+        try:
+            with trace_span("Prehash prompt blocks", "core_schedule"):
+                req = Request.from_engine_core_request(
+                    request, eng.core.request_block_hasher
+                )
+        except BaseException as exc:  # noqa: BLE001 - raised on the step thread
+            req = exc
+        eng.input_q.put((_HASHED, (request, req)))
 
     def _select_engine_locked(self, request) -> _Engine:
         # The request's own choice wins, as in DPLBAsyncMPClient.
@@ -338,9 +402,7 @@ class _InprocEnginePool:
         owner: int,
         outputs: EngineCoreOutputs,
     ) -> None:
-        with trace_span(
-            "FT route output references", "ft_handoff"
-        ) as span:
+        with trace_span("FT route output references", "ft_handoff") as span:
             with self._client_lock:
                 client = self._clients.get(owner)
             if client is None:
@@ -433,6 +495,7 @@ class _InprocEnginePool:
                     else self._select_engine_locked(request)
                 )
                 eng.inflight += 1
+                eng.submitted += 1
                 self._req_engine[request_id] = eng.index
                 self._req_owner[request_id] = owner
                 self._owner_submitted[owner] += 1
@@ -441,10 +504,8 @@ class _InprocEnginePool:
                 route_span.finish_timing()
                 route_span.add_arg("engine_index", eng.index)
                 route_span.add_arg("continuation", False)
-        with trace_span(
-            "FT enqueue request reference", "ft_handoff"
-        ) as enqueue_span:
-            eng.input_q.put((_ADD, request))
+        with trace_span("FT enqueue request reference", "ft_handoff") as enqueue_span:
+            self._enqueue_add(eng, request)
             if enqueue_span:
                 enqueue_span.finish_timing()
                 enqueue_span.add_arg("request_id", request_id)
@@ -494,10 +555,7 @@ class _InprocEnginePool:
 
     def run_all(self, method: str, *args):
         with self._admin_lock:
-            return [
-                getattr(eng.core, method)(*args)
-                for eng in self._engines
-            ]
+            return [getattr(eng.core, method)(*args) for eng in self._engines]
 
     def run_first(self, method: str, *args):
         with self._admin_lock:
@@ -508,6 +566,8 @@ class _InprocEnginePool:
             if self._closed:
                 return
             self._closed = True
+        if self._prehash_pool is not None:
+            self._prehash_pool.shutdown(wait=False, cancel_futures=True)
         for eng in self._engines:
             eng.input_q.put((None, None))
         deadline = timeout if timeout is not None else 5.0
@@ -522,6 +582,16 @@ class _InprocEnginePool:
         logger.info(
             "FT frontend request distribution: %s",
             dict(sorted(self._owner_submitted.items())),
+        )
+        logger.info(
+            "FT engine routing: %s",
+            {
+                eng.index: {
+                    "submitted": eng.submitted,
+                    "final_inflight": eng.inflight,
+                }
+                for eng in self._engines
+            },
         )
 
 
@@ -538,7 +608,7 @@ class InprocEnginePoolFactory:
 
     def acquire(
         self,
-        client: "AsyncInprocClient",
+        client: AsyncInprocClient,
         vllm_config,
         executor_class,
         log_stats: bool,
@@ -553,7 +623,7 @@ class InprocEnginePoolFactory:
                 )
             return self._pool
 
-    def release(self, client: "AsyncInprocClient", timeout: float | None) -> None:
+    def release(self, client: AsyncInprocClient, timeout: float | None) -> None:
         pool: _InprocEnginePool | None = None
         with self._lock:
             current = self._pool
@@ -573,7 +643,7 @@ class InprocEnginePoolFactory:
 
 
 class _InprocResources:
-    def __init__(self, client: "AsyncInprocClient"):
+    def __init__(self, client: AsyncInprocClient):
         self._client = client
 
     @property
@@ -629,9 +699,7 @@ class AsyncInprocClient:
         self._started = False
         self._closed = False
         self._factory = factory
-        self._pool = factory.acquire(
-            self, vllm_config, executor_class, log_stats
-        )
+        self._pool = factory.acquire(self, vllm_config, executor_class, log_stats)
         self._engine_output_qs: list[queue.Queue] = [
             queue.Queue() for _ in range(self._pool.num_engines)
         ]
@@ -661,9 +729,7 @@ class AsyncInprocClient:
     def _deliver(self, engine_index: int, item) -> None:
         if self._closed:
             return
-        with trace_span(
-            "FT enqueue output references", "ft_handoff"
-        ) as span:
+        with trace_span("FT enqueue output references", "ft_handoff") as span:
             if self._sharded_frontend:
                 self._engine_output_qs[engine_index].put(item)
                 delivery = "shard_queue"
@@ -688,9 +754,7 @@ class AsyncInprocClient:
 
     async def add_request_async(self, request, engine_index: int | None = None) -> None:
         self._ensure_started()
-        with trace_span(
-            "FT API submit request (reference)", "ft_handoff"
-        ) as span:
+        with trace_span("FT API submit request (reference)", "ft_handoff") as span:
             self._pool.submit(request, self.client_index, engine_index)
             if span:
                 span.finish_timing()
@@ -748,7 +812,9 @@ class AsyncInprocClient:
             raise RuntimeError("only frontend 0 may reset the shared startup cache")
         with self._pool._route_lock:
             if self._pool._req_engine:
-                raise RuntimeError("cannot reset the startup cache with active requests")
+                raise RuntimeError(
+                    "cannot reset the startup cache with active requests"
+                )
         self._pool.run_all("reset_mm_cache")
 
     async def reset_prefix_cache_async(self) -> None:
