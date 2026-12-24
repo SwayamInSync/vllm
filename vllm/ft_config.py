@@ -87,7 +87,9 @@ def configure_serving(args: argparse.Namespace) -> None:
     # With several API threads the pool only adds CPU use.
     threaded_output = api_threads == 1
     output_threads = min(8, max(1, (os.cpu_count() or 1) // engines))
-    encode_threads = max(api_threads, min(16, len(os.sched_getaffinity(0)) // 4))
+    quarter = len(os.sched_getaffinity(0)) // 4
+    encode_threads = max(api_threads, min(16, quarter))
+    mm_threads = max(api_threads, min(8, quarter))
     defaults = {
         "VLLM_FT_INPROC": "1",
         "VLLM_FT_INPROC_ENGINES": str(engines),
@@ -96,8 +98,7 @@ def configure_serving(args: argparse.Namespace) -> None:
         "VLLM_FT_THREADED_OUTPUT": "1" if threaded_output else "0",
         "VLLM_FT_OUTPUT_THREADS": str(output_threads),
         "VLLM_FT_ENCODE_THREADS": str(encode_threads),
-        # As many as without sharing. More only sent larger groups to a busy GPU.
-        "VLLM_FT_MM_THREADS": str(api_threads),
+        "VLLM_FT_MM_THREADS": str(mm_threads),
         "VLLM_FT_TOKENIZER_THREADLOCAL": "1",
         "VLLM_FT_IMMORTALIZE": "1",
         "VLLM_FT_MODEL_THREAD": "0" if _uses_speculation(args) else "1",
