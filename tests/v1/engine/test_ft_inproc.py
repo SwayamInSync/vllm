@@ -1362,17 +1362,18 @@ def test_api_servers_share_the_tokenizer_copies_of_the_pool(
 
 
 @pytest.mark.parametrize(
-    "cpus, api_threads, expected", [(4, 1, 1), (4, 2, 2), (32, 2, 8), (88, 8, 16)]
+    "cpus, api_threads, encode, mm",
+    [(4, 1, 1, 1), (4, 2, 2, 2), (20, 2, 5, 5), (88, 1, 16, 8), (88, 12, 16, 12)],
 )
 def test_defaults_of_the_shared_threads(
-    ft_env, monkeypatch, cpus, api_threads, expected
+    ft_env, monkeypatch, cpus, api_threads, encode, mm
 ):
     monkeypatch.setenv("VLLM_FT_ENCODE_THREADS", "")
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(cpus)))
     monkeypatch.setenv("VLLM_FT_MM_THREADS", "")
     ft_config.configure_serving(serve_args(api_server_count=api_threads))
-    assert os.environ["VLLM_FT_ENCODE_THREADS"] == str(expected)
-    assert os.environ["VLLM_FT_MM_THREADS"] == str(api_threads)
+    assert os.environ["VLLM_FT_ENCODE_THREADS"] == str(encode)
+    assert os.environ["VLLM_FT_MM_THREADS"] == str(mm)
 
 
 GIB = 1 << 30
