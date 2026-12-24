@@ -292,13 +292,13 @@ async def merge_async_iterators(
             done, _ = await asyncio.wait(awaits.keys(), return_when=FIRST_COMPLETED)
             for d in done:
                 pair = awaits.pop(d)
-                try:
-                    item = await d
-                    i, it = pair
-                    awaits[loop.create_task(anext(it))] = pair
-                    yield i, item
-                except StopAsyncIteration:
-                    pass
+                # Raised here, it would tie its task and this frame into a cycle.
+                if isinstance(d.exception(), StopAsyncIteration):
+                    continue
+                item = d.result()
+                i, it = pair
+                awaits[loop.create_task(anext(it))] = pair
+                yield i, item
     finally:
         # Cancel any remaining iterators
         for f, (_, it) in awaits.items():

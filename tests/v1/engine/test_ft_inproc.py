@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import argparse
 import asyncio
+import gc
 import os
 import queue
 import socket
@@ -42,6 +43,7 @@ from vllm.renderers.params import TokenizeParams
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tokenizers import hf as hf_tokenizers
 from vllm.tokenizers import maybe_make_thread_pool
+from vllm.utils.async_utils import merge_async_iterators
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.interface import PauseState
@@ -1534,3 +1536,42 @@ def test_api_servers_share_one_image_processor(monkeypatch):
     assert share(image_config(3, model="other")) is not first
     one = image_config(3).get_multimodal_config().mm_processor_cache_gb * GIB
     assert first.cache._cache.capacity == 4 * one
+
+
+async def numbers(n, error=None):
+    for i in range(n):
+        await asyncio.sleep(0)
+        yield i
+    if error:
+        raise error
+
+
+async def merged(*iterators):
+    return [x async for x in merge_async_iterators(*iterators)]
+
+
+def test_a_request_with_several_prompts_leaves_no_garbage():
+    async def requests():
+        assert await merged(numbers(2), numbers(1))  # what is only created once
+        gc.collect()
+        gc.disable()
+        try:
+            for _ in range(20):
+                items = await merged(numbers(3), numbers(0), numbers(2))
+                assert sorted(items) == [(0, 0), (0, 1), (0, 2), (2, 0), (2, 1)]
+            return gc.collect()
+        finally:
+            gc.enable()
+
+    assert asyncio.run(requests()) < 20  # less than one object per request
+
+
+def test_an_error_of_one_prompt_ends_the_request():
+    async def request():
+        other = numbers(1000)
+        with pytest.raises(ValueError, match="bad prompt"):
+            await merged(other, numbers(1, ValueError("bad prompt")))
+        with pytest.raises(StopAsyncIteration):  # it was closed early
+            await other.__anext__()
+
+    asyncio.run(request())
