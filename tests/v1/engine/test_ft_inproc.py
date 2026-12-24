@@ -27,6 +27,7 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import PreTrainedTokenizerFast
 
 from vllm import ft_config
+from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config.compilation import CUDAGraphMode
 from vllm.connections import HTTPConnection
 from vllm.device_allocator import cumem
@@ -1575,3 +1576,42 @@ def test_an_error_of_one_prompt_ends_the_request():
             await other.__anext__()
 
     asyncio.run(request())
+
+
+def test_engines_that_share_a_model_class_run_their_own_compiled_code():
+    class Model(TorchCompileWithNoGuardsWrapper):
+        def __init__(self, compiled):
+            self._compiled_bytecode = compiled.__code__
+            self.layerwise_nvtx_tracing_enabled = False
+            self.vllm_config = SimpleNamespace(
+                compilation_config=SimpleNamespace(mode=None)
+            )
+
+        def forward(self, wait, *, scale=1):
+            return "not compiled"
+
+    def first(self, wait, *, scale=1):
+        wait()
+        return "first", scale
+
+    def second(self, wait, *, scale=1):
+        wait()
+        return "second", scale
+
+    original = Model.forward.__code__
+    models = [Model(first), Model(second)]
+    entered, leave = threading.Barrier(3), [threading.Event(), threading.Event()]
+
+    def wait(i):
+        entered.wait(10)
+        leave[i].wait(10)
+
+    with ThreadPoolExecutor(2) as pool:
+        running = [pool.submit(m, partial(wait, i)) for i, m in enumerate(models)]
+        entered.wait(10)  # both engines are inside their compiled code
+        assert Model.forward.__code__ is original
+        for event, result in zip(leave, running):
+            event.set()
+            result.result(10)
+        assert [r.result() for r in running] == [("first", 1), ("second", 1)]
+    assert Model.forward.__code__ is original

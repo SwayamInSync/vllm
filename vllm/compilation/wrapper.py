@@ -6,7 +6,7 @@ import sys
 from abc import abstractmethod
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
-from types import CodeType
+from types import CodeType, FunctionType, MethodType
 from typing import Any, ParamSpec, TypeVar
 
 import torch
@@ -182,10 +182,9 @@ class TorchCompileWithNoGuardsWrapper:
                     self._compiled_callable, *args, **kwargs
                 )
             else:
-                with self._dispatch_to_compiled_code():
-                    return self._call_with_optional_nvtx_range(
-                        self.forward, *args, **kwargs
-                    )
+                return self._call_with_optional_nvtx_range(
+                    self._compiled_forward(), *args, **kwargs
+                )
         else:
             ctx = (
                 nullcontext()
@@ -261,25 +260,31 @@ class TorchCompileWithNoGuardsWrapper:
             )
             raise RuntimeError(msg)
 
-    @contextmanager
-    def _dispatch_to_compiled_code(self) -> Generator[None, None, None]:
+    def _compiled_forward(self) -> Callable[..., Any]:
         # noqa: E501
         """
-        Context manager to dispatch to internally compiled code for torch<2.8.
+        ``forward`` with the internally compiled code, for torch<2.8.
         Why does this work? Because Dynamo guarantees that the compiled
         bytecode has exactly the same arguments, cell variables, and free
-        variables as the original code. Therefore we can directly switch
-        the code object in the function and call it.
+        variables as the original code. Therefore we can directly call a
+        function made from it.
 
         See https://dev-discuss.pytorch.org/t/what-is-the-relationship-requirement-among-original-bytecode-transformed-bytecode-and-bytecode-returned-by-hooks-in-dynamo/1693/7 for more details.
+
+        The code of the class's own function stays as it is: several engines in
+        one process share the class, and each has its own compiled code.
         """  # noqa: E501 line too long
-        original = self.original_code_object()
         assert self._compiled_bytecode is not None
-        self.__class__.forward.__code__ = self._compiled_bytecode
-        try:
-            yield
-        finally:
-            self.__class__.forward.__code__ = original
+        original = self.__class__.forward
+        compiled = FunctionType(
+            self._compiled_bytecode,
+            original.__globals__,
+            original.__name__,
+            original.__defaults__,
+            original.__closure__,
+        )
+        compiled.__kwdefaults__ = original.__kwdefaults__
+        return MethodType(compiled, self)
 
 
 def reset_compile_wrapper(model: torch.nn.Module) -> None:
