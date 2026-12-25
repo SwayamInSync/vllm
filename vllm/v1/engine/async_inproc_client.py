@@ -25,10 +25,11 @@ Single engine (``VLLM_FT_INPROC_ENGINES=1``):
 Multi engine (``VLLM_FT_INPROC_ENGINES=M``): M EngineCores, each pinned to
 ``cuda:i`` and driven by its own step thread, all funnelling their
 ``EngineCoreOutputs`` into ONE shared asyncio output queue -- i.e. one frontend
-output_handler / OutputProcessor serving M engines. Requests are routed to the
-least-loaded engine. This is the regime that puts the single-threaded frontend
-under aggregate load; combined with ``VLLM_FT_THREADED_OUTPUT=1`` the frontend
-output processing is itself threaded.
+output_handler / OutputProcessor serving M engines. A request goes to the
+least-loaded engine, and the rest of its prompts take the engines in turn. This
+is the regime that puts the single-threaded frontend under aggregate load;
+combined with ``VLLM_FT_THREADED_OUTPUT=1`` the frontend output processing is
+itself threaded.
 
 The in-process placement replicates the mechanism vLLM's ``UniProcExecutor``
 already uses: ``device_config.device = cuda:i`` makes the worker bind ``cuda:i``
@@ -53,6 +54,7 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 from typing import Any
 
@@ -83,6 +85,24 @@ _HASHING = "hashing"
 _HASHED = "hashed"
 
 _FWD_CTX_PATCHED = False
+
+# The engine that got the last prompt of the current HTTP request, or empty.
+_last_engine: ContextVar[list[int] | None] = ContextVar("last_engine", default=None)
+
+
+class SpreadPrompts:
+    """ASGI middleware that divides the prompts of a request over the engines.
+
+    The answer waits for the last prompt, so every engine gets an equal part.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http":
+            _last_engine.set([])  # shared by the tasks of this request
+        await self.app(scope, receive, send)
 
 
 def apply_forward_context_tls_patch() -> None:
@@ -567,7 +587,14 @@ class _InprocEnginePool:
             )
         if index is not None:
             return self._engines[index]
-        return min(self._engines, key=lambda item: item.inflight)
+        last = _last_engine.get()
+        if last:
+            eng = self._engines[(last[0] + 1) % len(self._engines)]
+        else:
+            eng = min(self._engines, key=lambda item: item.inflight)
+        if last is not None:
+            last[:] = [eng.index]
+        return eng
 
     def _dispatch_outputs(
         self,

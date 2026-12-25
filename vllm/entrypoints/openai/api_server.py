@@ -257,6 +257,11 @@ def build_app(
         allow_headers=args.allowed_headers,
     )
 
+    if int(os.getenv("VLLM_FT_INPROC_ENGINES", "1") or "1") > 1:
+        from vllm.v1.engine.async_inproc_client import SpreadPrompts
+
+        app.add_middleware(SpreadPrompts)
+
     app.exception_handler(HTTPException)(http_exception_handler)
     app.exception_handler(RequestValidationError)(validation_exception_handler)
     app.exception_handler(EngineGenerateError)(engine_error_handler)

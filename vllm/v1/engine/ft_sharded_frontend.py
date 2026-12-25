@@ -86,10 +86,10 @@ class ShardedOutputProcessor:
     def add_request(self, request, prompt, parent_req=None, index=0, queue=None) -> int:
         """Register a request in its shard; return the chosen engine index.
 
-        The engine index is picked from the client's least-loaded engine so the
-        shard (which owns detok state) and the engine (which produces tokens)
-        stay aligned. The caller must route the EngineCoreRequest to the SAME
-        engine (``add_request_async(engine_index=...)``).
+        The client picks the engine, so the shard (which owns detok state) and
+        the engine (which produces tokens) stay aligned. The caller must route
+        the EngineCoreRequest to the SAME engine
+        (``add_request_async(engine_index=...)``).
         """
         idx = self._client.get_request_engine(request.request_id)
         if idx is None:

@@ -33,7 +33,8 @@ from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.connections import HTTPConnection
 from vllm.device_allocator import cumem
-from vllm.entrypoints.openai.api_server import create_server_socket
+from vllm.entrypoints.openai.api_server import build_app, create_server_socket
+from vllm.entrypoints.openai.cli_args import make_arg_parser
 from vllm.entrypoints.openai.ft_threaded_api_server import _make_worker_sockets
 from vllm.entrypoints.serve.instrumentator import metrics as http_metrics
 from vllm.model_executor.parameter import BasevLLMParameter
@@ -657,6 +658,66 @@ def test_request_can_choose_its_engine(routing_pool, rank, engine):
     assert routing_pool.pick_engine(request) == engine
     routing_pool.submit(request, 0)
     assert routing_pool.request_engine(0, "a") == engine
+
+
+def http_requests(pool, *prompts, scope_type="http"):
+    """Send requests with so many prompts at once, each prompt in its own task."""
+
+    async def send(name, index):
+        await asyncio.sleep(0)
+        request = make_request(f"{name}-{index}", 4)
+        engine = pool.pick_engine(request)
+        pool.submit(request, 0, engine)
+        return engine
+
+    async def app(scope, receive, reply):
+        name, count = scope["name"], scope["prompts"]
+        scope["engines"] = await asyncio.gather(*(send(name, i) for i in range(count)))
+
+    async def run():
+        scopes = [
+            {"type": scope_type, "name": f"{scope_type}{i}", "prompts": count}
+            for i, count in enumerate(prompts)
+        ]
+        served = aic.SpreadPrompts(app)
+        await asyncio.gather(*(served(scope, None, None) for scope in scopes))
+        return [scope["engines"] for scope in scopes]
+
+    return asyncio.run(run())
+
+
+def test_the_prompts_of_a_request_are_divided_over_the_engines(routing_pool):
+    # Engine 1 is far busier, so the load alone would send everything to engine 0.
+    engines = http_requests(routing_pool, 64, 7, 1, 1)
+    assert engines == [[0, 1] * 32, [0, 1] * 3 + [0], [0], [0]]
+
+
+def test_requests_start_on_the_less_loaded_engine(routing_pool):
+    routing_pool._engines[0].inflight = 150
+    assert http_requests(routing_pool, 3, 1) == [[1, 0, 1], [1]]
+    # Outside of an HTTP request every prompt goes by the load.
+    routing_pool._engines[0].inflight = 200
+    assert http_requests(routing_pool, 3, scope_type="websocket") == [[1, 1, 1]]
+
+
+def test_a_chosen_engine_does_not_change_the_division(routing_pool):
+    async def run():
+        aic._last_engine.set([])
+        chosen = make_request("chosen", 4)
+        chosen.data_parallel_rank = 1
+        plain = make_request("plain", 4)
+        return [routing_pool.pick_engine(q) for q in (plain, chosen, chosen, plain)]
+
+    assert asyncio.run(run()) == [0, 1, 1, 1]
+
+
+@pytest.mark.parametrize("engines", ["1", "2"])
+def test_the_api_divides_prompts_only_between_several_engines(monkeypatch, engines):
+    monkeypatch.setenv("VLLM_FT_INPROC_ENGINES", engines)
+    args = make_arg_parser(argparse.ArgumentParser()).parse_args([])
+    app = build_app(args, ("generate",))
+    classes = [middleware.cls for middleware in app.user_middleware]
+    assert (aic.SpreadPrompts in classes) == (engines == "2")
 
 
 def test_late_interaction_requests_share_an_engine(routing_pool):
