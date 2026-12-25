@@ -65,10 +65,14 @@ from vllm.v1.engine.ft_sharded_frontend import ShardedOutputProcessor
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
 from vllm.v1.engine.parallel_sampling import ParentRequest
-from vllm.v1.executor.uniproc_executor import ModelThread
+from vllm.v1.executor.uniproc_executor import (
+    AsyncOutputFuture,
+    ModelThread,
+    ModelThreadFuture,
+)
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.stats import IterationStats, PrefillStats, SchedulerStats
-from vllm.v1.outputs import LogprobsLists
+from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -358,6 +362,125 @@ def test_a_request_that_cannot_be_prepared_fails_alone(stepping_pool, num_tokens
     }
     assert not stepping_pool.engine_dead()
     assert not stepping_pool._req_owner and stepping_pool._engines[0].inflight == 0
+
+
+def build_all_ahead(pool, eng):
+    for _ in range(eng.input_q.qsize()):
+        pool._build_ahead(eng)
+
+
+def test_requests_are_built_ahead_and_admitted_in_order(pool):
+    eng = make_engine()
+    eng.core.reset = lambda: eng.core.log.append(("call",))
+    for request_id in ("a", "b"):
+        pool._enqueue_add(eng, make_request(request_id, 32))
+    eng.input_q.put((aic._ABORT, ["a"]))
+    eng.input_q.put((aic._CALL, (Future(), "reset", ())))
+    pool._enqueue_add(eng, make_request("c", 32))
+    build_all_ahead(pool, eng)
+    # Nothing reached the scheduler, and what follows the call was not touched.
+    assert eng.core.log == [("inline", "a"), ("inline", "b")]
+    assert eng.input_q.qsize() == 1
+    pool._drain_input(eng, 0)
+    assert eng.core.log[2:] == [
+        ("add", "a", 2),
+        ("add", "b", 2),
+        ("abort", "a"),
+        ("call",),
+        ("inline", "c"),
+        ("add", "c", 2),
+    ]
+    assert not eng.backlog and eng.input_q.empty()
+
+
+def test_a_chunk_built_ahead_waits_for_the_hashes_of_the_first_one(pool):
+    release = threading.Event()
+    inner = get_request_block_hasher(BLOCK, sha256)
+
+    def hasher(request):
+        if request.num_tokens == 160:
+            assert release.wait(10)
+        return inner(request)
+
+    eng = make_engine(hasher)
+    pool._enqueue_add(eng, make_request("slow", 160))
+    eng.input_q.put((aic._ADD, make_request("slow", 32)))
+    build_all_ahead(pool, eng)
+    pool._drain_input(eng, 0)
+    assert eng.core.log == [("inline", "slow")]
+    release.set()
+    drain_until(pool, eng, lambda: len(eng.core.log) == 4)
+    assert eng.core.log[1:] == [
+        ("prebuilt", "slow"),
+        ("add", "slow", 10),
+        ("add", "slow", 2),
+    ]
+
+
+def test_a_request_that_cannot_be_built_ahead_fails_alone(stepping_pool):
+    stepping_pool._closed = True  # the test takes the place of the step thread
+    for eng in stepping_pool._engines:
+        eng.thread.join(5)
+    stepping_pool._closed, eng = False, stepping_pool._engines[0]
+    for request_id in ("bad", "good"):
+        request = make_request(request_id, 4)
+        request.client_index = 0
+        eng.input_q.put((aic._ADD, request))
+    build_all_ahead(stepping_pool, eng)
+    assert stepping_pool._clients[0].seen.empty()
+    stepping_pool._drain_input(eng, 0)
+    assert stepping_pool._clients[0].seen.get_nowait() == ("bad", FinishReason.ERROR)
+    assert list(eng.core.scheduler.left) == ["good"]
+
+
+class FakeStepOutput(AsyncModelRunnerOutput):
+    """The output of a step that the GPU finishes when it is asked again."""
+
+    def __init__(self, event_name):
+        self.queries, self.finished = 0, False
+        setattr(self, event_name, SimpleNamespace(query=self.query))
+
+    def query(self):
+        self.queries += 1
+        self.finished = self.queries == 3
+        return self.finished
+
+    def get_output(self):
+        assert self.finished
+        return "output"
+
+
+@pytest.mark.parametrize("event_name", ["copy_event", "async_copy_ready_event"])
+@pytest.mark.parametrize("model_thread", [False, True])
+def test_the_step_thread_works_while_the_gpu_does(event_name, model_thread):
+    output, worked = FakeStepOutput(event_name), []
+
+    def work():
+        assert not output.finished
+        worked.append(output.queries)
+
+    if model_thread:
+        inner = Future()
+        future = ModelThreadFuture(inner, True, work)
+        threading.Timer(0.05, inner.set_result, [output]).start()
+    else:
+        future = AsyncOutputFuture(output, True, work)
+    assert future.result() == "output"
+    assert set(worked) == {1, 2} and output.queries == 3
+    assert future.result() == "output" and output.queries == 3
+
+
+def test_errors_of_a_step_and_of_the_work_beside_it_are_raised():
+    inner = Future()
+    inner.set_exception(ValueError("step"))
+    with pytest.raises(ValueError, match="step"):
+        ModelThreadFuture(inner, True, lambda: None).result()
+
+    def broken():
+        raise RuntimeError("work")
+
+    with pytest.raises(RuntimeError, match="work"):
+        AsyncOutputFuture(FakeStepOutput("copy_event"), True, broken).result()
 
 
 def test_shutdown_without_timeout_aborts_running_requests(stepping_pool):

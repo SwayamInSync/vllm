@@ -27,10 +27,36 @@ from vllm.v1.worker.worker_base import WorkerWrapperBase
 logger = init_logger(__name__)
 
 
+# Asking the GPU more often slows the thread that launches kernels meanwhile.
+_QUERY_INTERVAL_S = 20e-6
+
+
+def _get_output(
+    output: AsyncModelRunnerOutput, while_waiting: Callable[[], None] | None
+) -> ModelRunnerOutput:
+    """Wait for the step and call ``while_waiting`` until it is done."""
+    if while_waiting is not None:
+        event = getattr(output, "copy_event", None) or getattr(
+            output, "async_copy_ready_event", None
+        )
+        while event is not None and not event.query():
+            next_query = time.perf_counter() + _QUERY_INTERVAL_S
+            while_waiting()
+            while time.perf_counter() < next_query:
+                while_waiting()
+    return output.get_output()
+
+
 class AsyncOutputFuture(Future):
-    def __init__(self, async_output: AsyncModelRunnerOutput, single_value: bool):
+    def __init__(
+        self,
+        async_output: AsyncModelRunnerOutput,
+        single_value: bool,
+        while_waiting: Callable[[], None] | None = None,
+    ):
         self.async_output = async_output
         self.single_value = single_value
+        self.while_waiting = while_waiting
         super().__init__()
 
     def result(self, timeout=None):
@@ -39,7 +65,7 @@ class AsyncOutputFuture(Future):
 
         if not super().done():
             try:
-                output = self.async_output.get_output()
+                output = _get_output(self.async_output, self.while_waiting)
                 self.set_result(output if self.single_value else [output])
             except Exception as e:
                 self.set_exception(e)
@@ -100,9 +126,15 @@ class ModelThread:
 
 
 class ModelThreadFuture(Future):
-    def __init__(self, inner: Future, single_value: bool):
+    def __init__(
+        self,
+        inner: Future,
+        single_value: bool,
+        while_waiting: Callable[[], None] | None = None,
+    ):
         self.inner = inner
         self.single_value = single_value
+        self.while_waiting = while_waiting
         super().__init__()
 
     def result(self, timeout=None):
@@ -113,7 +145,7 @@ class ModelThreadFuture(Future):
             try:
                 output = self.inner.result()
                 if isinstance(output, AsyncModelRunnerOutput):
-                    output = output.get_output()
+                    output = _get_output(output, self.while_waiting)
                 self.set_result(output if self.single_value else [output])
             except Exception as e:
                 self.set_exception(e)
@@ -121,6 +153,9 @@ class ModelThreadFuture(Future):
 
 
 class UniProcExecutor(Executor):
+    # Called again and again while a thread waits for the GPU to end a step.
+    while_waiting: Callable[[], None] | None = None
+
     def _init_executor(self) -> None:
         """Initialize the worker and load the model."""
         self.model_thread: ModelThread | None = None
@@ -183,7 +218,7 @@ class UniProcExecutor(Executor):
                 run_method, self.driver_worker, method, args, kwargs
             )
             if non_block:
-                return ModelThreadFuture(inner, single_value)
+                return ModelThreadFuture(inner, single_value, self.while_waiting)
             result = inner.result()
             return result if single_value else [result]
 
@@ -194,7 +229,7 @@ class UniProcExecutor(Executor):
         try:
             result = run_method(self.driver_worker, method, args, kwargs)
             if isinstance(result, AsyncModelRunnerOutput):
-                return AsyncOutputFuture(result, single_value)
+                return AsyncOutputFuture(result, single_value, self.while_waiting)
             future = Future[Any]()
             future.set_result(result if single_value else [result])
         except Exception as e:

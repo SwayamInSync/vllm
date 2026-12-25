@@ -83,6 +83,7 @@ _ABORT = "abort"
 _CALL = "call"
 _HASHING = "hashing"
 _HASHED = "hashed"
+_BUILT = "built"
 
 _FWD_CTX_PATCHED = False
 
@@ -227,6 +228,7 @@ class _InprocEnginePool:
             )
             eng = _Engine(index, core)
             core.finish_early = partial(self._finish_early, eng)
+            core.model_executor.while_waiting = partial(self._build_ahead, eng)
             self._engines.append(eng)
 
         self._prehash_min_tokens = int(
@@ -391,6 +393,38 @@ class _InprocEnginePool:
             return eng.backlog.popleft()
         return eng.input_q.get(wait > 0, wait or None)
 
+    def _build_ahead(self, eng: _Engine) -> None:
+        """Build the next queued request while the step thread waits for the GPU.
+
+        Only admitting it is left for the time between two steps, in which a GPU
+        with a short step can fall idle. The messages keep their order, and
+        nothing overtakes a call.
+        """
+        if not eng.input_q.queue:  # takes no lock, this is polled
+            return
+        if eng.backlog and eng.backlog[-1][0] == _CALL:
+            return
+        try:
+            kind, payload = eng.input_q.get_nowait()
+        except queue.Empty:
+            return
+        if kind == _ADD:
+            kind, payload = _BUILT, (payload, self._build(eng, payload))
+        eng.backlog.append((kind, payload))
+
+    @staticmethod
+    def _build(eng: _Engine, request, req: Request | None = None):
+        """Return what the scheduler needs, or the exception that building raised."""
+        with trace_span("Core preprocess request", "core_schedule") as span:
+            try:
+                built = eng.core.preprocess_add_request(request, req)
+            except Exception as exc:  # noqa: BLE001 - only this request fails
+                return exc
+            if span:
+                span.finish_timing()
+                span.add_arg("request_id", request.request_id)
+        return built
+
     def _finish_hashing(self, eng: _Engine) -> None:
         """Admit requests sent before a call that are still being hashed.
 
@@ -420,10 +454,11 @@ class _InprocEnginePool:
                 self._admit(eng, request, req)
             for message in waiting:
                 self._handle_input(eng, *message)
-        elif kind == _ADD:
-            waiting = eng.hashing.get(payload.request_id)
+        elif kind in (_ADD, _BUILT):
+            request, built = payload if kind == _BUILT else (payload, None)
+            waiting = eng.hashing.get(request.request_id)
             if waiting is None:
-                self._admit(eng, payload)
+                self._admit(eng, request, built=built)
             else:
                 waiting.append((kind, payload))
         elif kind == _ABORT:
@@ -530,22 +565,21 @@ class _InprocEnginePool:
                 self._req_engine[request_id] = eng.index
                 eng.inflight += 1
 
-    def _admit(self, eng: _Engine, request, req: Request | None = None) -> None:
+    def _admit(
+        self, eng: _Engine, request, req: Request | None = None, built=None
+    ) -> None:
         self._ensure_route(eng, request)
         if self._draining:
             self._finish_early(
                 eng, request.client_index, [request.request_id], FinishReason.ABORT
             )
             return
-        with trace_span("Core preprocess request", "core_schedule") as span:
-            try:
-                req, wave = eng.core.preprocess_add_request(request, req)
-            except Exception as exc:  # noqa: BLE001 - only this request fails
-                self._reject(eng, request, exc)
-                return
-            if span:
-                span.finish_timing()
-                span.add_arg("request_id", req.request_id)
+        if built is None:
+            built = self._build(eng, request, req)
+        if isinstance(built, Exception):
+            self._reject(eng, request, built)
+            return
+        req, wave = built
         with trace_span("Core admit request to scheduler", "core_schedule") as span:
             eng.core.add_request(req, wave)
             if span:
