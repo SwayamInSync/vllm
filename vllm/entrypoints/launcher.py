@@ -4,9 +4,9 @@
 import asyncio
 import signal
 import socket
-import threading
+from collections.abc import Callable
 from functools import partial
-from typing import Any
+from typing import Any, Protocol
 
 import uvicorn
 from fastapi import FastAPI
@@ -24,13 +24,22 @@ from vllm.utils.network_utils import find_process_using_port
 logger = init_logger(__name__)
 
 
+class ServerLifecycle(Protocol):
+    """Starts and stops a server that does not run on the main thread, where it
+    would get the process's signals itself."""
+
+    async def ready(self) -> None:
+        """Called before the server listens. Returns when it may."""
+
+    def on_stop(self, stop: Callable[[], None]) -> None:
+        """Takes the function that stops the server. It is not thread-safe."""
+
+
 async def serve_http(
     app: FastAPI,
     sock: socket.socket | None,
     enable_ssl_refresh: bool = False,
-    install_signal_handlers: bool = True,
-    external_shutdown_event: threading.Event | None = None,
-    startup_barrier: threading.Barrier | None = None,
+    lifecycle: ServerLifecycle | None = None,
     **uvicorn_kwargs: Any,
 ):
     """
@@ -82,9 +91,8 @@ async def serve_http(
 
     loop = asyncio.get_running_loop()
 
-    if startup_barrier is not None:
-        # All API threads open the port together, once every one of them is ready.
-        await loop.run_in_executor(None, startup_barrier.wait)
+    if lifecycle is not None:
+        await lifecycle.ready()
 
     watchdog_task = loop.create_task(watchdog_loop(server, app.state.engine_client))
     server_task = loop.create_task(server.serve(sockets=[sock] if sock else None))
@@ -108,16 +116,20 @@ async def serve_http(
     async def dummy_shutdown() -> None:
         pass
 
-    if install_signal_handlers:
+    if lifecycle is None:
         loop.add_signal_handler(signal.SIGINT, signal_handler)
         loop.add_signal_handler(signal.SIGTERM, signal_handler)
+    else:
+
+        def stop() -> None:
+            # uvicorn does this for a signal: it closes the port first.
+            server.should_exit = True
+            shutdown_event.set()
+
+        lifecycle.on_stop(stop)
 
     async def handle_shutdown() -> None:
-        if external_shutdown_event is None:
-            await shutdown_event.wait()
-        else:
-            while not external_shutdown_event.is_set():
-                await asyncio.sleep(0.1)
+        await shutdown_event.wait()
 
         engine_client = app.state.engine_client
         timeout = engine_client.vllm_config.shutdown_timeout

@@ -41,9 +41,10 @@ class ParentRequest:
         self.external_req_id = request.external_req_id
         self.sampling_params = sampling_params
 
-        # Children on several in-process engines finish on several threads. Held
-        # while an output is built and queued, so the last one is queued last.
-        self.lock = threading.Lock()
+        # With several engines in one process, the children can finish on several
+        # threads.
+        self._lock = threading.Lock()
+        self._recorded = False
         self.child_requests = set()
         self.output_aggregator = (
             [cast(CompletionOutput, None)] * sampling_params.n
@@ -106,6 +107,14 @@ class ParentRequest:
         child_request_id: str,
         completion_output: CompletionOutput,
     ) -> tuple[list[CompletionOutput], bool]:
+        with self._lock:
+            return self._get_outputs(child_request_id, completion_output)
+
+    def _get_outputs(
+        self,
+        child_request_id: str,
+        completion_output: CompletionOutput,
+    ) -> tuple[list[CompletionOutput], bool]:
         already_finished_and_returned: bool = False
         if completion_output.finished():
             if child_request_id in self.child_requests:
@@ -135,6 +144,15 @@ class ParentRequest:
         )
         return self.max_num_generation_tokens
 
+    def _observe_last_child(self, num_generation_tokens: int) -> int | None:
+        """The most tokens of any child, once, when all of them have finished."""
+        with self._lock:
+            most = self.observe_num_generation_tokens(num_generation_tokens)
+            if self.child_requests or self._recorded:
+                return None
+            self._recorded = True
+            return most
+
     @staticmethod
     def observe_finished_request(
         parent_req: "ParentRequest | None",
@@ -143,12 +161,11 @@ class ParentRequest:
     ):
         n_param = parent_req.n if parent_req is not None else 1
 
+        most_tokens: int | None = num_generation_tokens
         if parent_req is not None:
-            num_generation_tokens = parent_req.observe_num_generation_tokens(
-                num_generation_tokens
-            )
+            most_tokens = parent_req._observe_last_child(num_generation_tokens)
 
         # Child requests finished, we can now record to iteration stats
-        if parent_req is None or not parent_req.child_requests:
-            iteration_stats.max_num_generation_tokens_iter.append(num_generation_tokens)
+        if most_tokens is not None:
+            iteration_stats.max_num_generation_tokens_iter.append(most_tokens)
             iteration_stats.n_params_iter.append(n_param)

@@ -8,7 +8,6 @@ from fastapi.responses import Response
 from vllm.config import ProfilerConfig
 from vllm.engine.protocol import EngineClient
 from vllm.logger import init_logger
-from vllm.profiler.ipc_trace import start_trace, stop_trace
 
 logger = init_logger(__name__)
 
@@ -23,7 +22,6 @@ def engine_client(request: Request) -> EngineClient:
 async def start_profile(raw_request: Request):
     logger.info("Starting profiler...")
     await engine_client(raw_request).start_profile()
-    start_trace()
     logger.info("Profiler started.")
     return Response(status_code=200)
 
@@ -31,7 +29,6 @@ async def start_profile(raw_request: Request):
 @router.post("/stop_profile")
 async def stop_profile(raw_request: Request):
     logger.info("Stopping profiler...")
-    stop_trace()
     await engine_client(raw_request).stop_profile()
     logger.info("Profiler stopped.")
     return Response(status_code=200)

@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
-import concurrent.futures
 import os
-import queue
 import socket
-import threading
 import time
 import warnings
 from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -30,7 +27,7 @@ from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
 from vllm.pooling_params import PoolingParams
-from vllm.renderers import renderer_from_config
+from vllm.renderers import BaseRenderer, renderer_from_config
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tasks import SupportedTask
@@ -41,7 +38,7 @@ from vllm.usage.usage_lib import UsageContext
 from vllm.utils.async_utils import cancel_task_threadsafe
 from vllm.utils.collection_utils import as_list
 from vllm.v1.engine import EngineCoreRequest, PauseMode
-from vllm.v1.engine.core_client import EngineCoreClient
+from vllm.v1.engine.core_client import AsyncMPClient, EngineCoreClient
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
@@ -56,98 +53,6 @@ from vllm.v1.metrics.prometheus import shutdown_prometheus
 from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
-
-_FT_PROFILE_BROKER_LOCK = threading.Lock()
-_FT_PROFILE_BROKER: "FTProcessWideProfilerBroker | None" = None
-
-
-class FTProcessWideProfilerBroker:
-    """Keep Kineto construction and control on the process main thread."""
-
-    def __init__(self, profiler_config: Any) -> None:
-        activities = [
-            torch.profiler.ProfilerActivity.CPU,
-            torch.profiler.ProfilerActivity.CUDA,
-        ]
-        worker_name = f"{socket.gethostname()}_{os.getpid()}.async_llm"
-        self.profiler = torch.profiler.profile(
-            activities=activities,
-            with_stack=profiler_config.torch_profiler_with_stack,
-            on_trace_ready=torch.profiler.tensorboard_trace_handler(
-                profiler_config.torch_profiler_dir,
-                worker_name=worker_name,
-                use_gzip=profiler_config.torch_profiler_use_gzip,
-            ),
-        )
-        self._commands: queue.Queue[
-            tuple[bool, concurrent.futures.Future[None]]
-        ] = queue.Queue()
-        self._closed = False
-
-    async def control(self, *, start: bool) -> None:
-        if self._closed:
-            raise RuntimeError("FT process-wide profiler broker is closed.")
-        completion: concurrent.futures.Future[None] = (
-            concurrent.futures.Future()
-        )
-        self._commands.put((start, completion))
-        await asyncio.wrap_future(completion)
-
-    def process_pending(self) -> int:
-        processed = 0
-        while True:
-            try:
-                start, completion = self._commands.get_nowait()
-            except queue.Empty:
-                return processed
-            try:
-                if start:
-                    self.profiler.start()
-                else:
-                    self.profiler.stop()
-            except BaseException as exc:
-                completion.set_exception(exc)
-            else:
-                completion.set_result(None)
-            processed += 1
-
-    def close(self) -> None:
-        self._closed = True
-        while True:
-            try:
-                _, completion = self._commands.get_nowait()
-            except queue.Empty:
-                return
-            completion.set_exception(
-                RuntimeError("FT process-wide profiler broker closed.")
-            )
-
-
-def install_ft_process_wide_profiler_broker(
-    broker: FTProcessWideProfilerBroker,
-) -> None:
-    global _FT_PROFILE_BROKER
-    with _FT_PROFILE_BROKER_LOCK:
-        if _FT_PROFILE_BROKER is not None:
-            raise RuntimeError("FT process-wide profiler broker already exists.")
-        _FT_PROFILE_BROKER = broker
-
-
-def remove_ft_process_wide_profiler_broker(
-    broker: FTProcessWideProfilerBroker,
-) -> None:
-    global _FT_PROFILE_BROKER
-    with _FT_PROFILE_BROKER_LOCK:
-        if _FT_PROFILE_BROKER is broker:
-            _FT_PROFILE_BROKER = None
-
-
-def _get_ft_process_wide_profiler_broker() -> FTProcessWideProfilerBroker:
-    with _FT_PROFILE_BROKER_LOCK:
-        broker = _FT_PROFILE_BROKER
-    if broker is None:
-        raise RuntimeError("FT process-wide profiler broker is unavailable.")
-    return broker
 
 
 class InputStreamError(Exception):
@@ -179,6 +84,10 @@ class AsyncLLM(EngineClient):
         client_addresses: dict[str, Any] | None = None,
         client_count: int = 1,
         client_index: int = 0,
+        *,
+        renderer: BaseRenderer | None = None,
+        engine_core: AsyncMPClient | None = None,
+        logger_manager: StatLoggerManager | None = None,
     ) -> None:
         """
         Create an AsyncLLM.
@@ -195,6 +104,10 @@ class AsyncLLM(EngineClient):
                 If not provided, default stat loggers will be used.
                 PLEASE BE AWARE THAT STAT LOGGER IS NOT STABLE
                 IN V1, AND ITS BASE CLASS INTERFACE MIGHT CHANGE.
+            renderer: Prepares the prompts. Created if not provided.
+            engine_core: Connection to the engines. If not provided, engine
+                processes are started and connected to.
+            logger_manager: Used instead of creating one from `stat_loggers`.
 
         Returns:
             None
@@ -224,7 +137,9 @@ class AsyncLLM(EngineClient):
                 "enabling logging without default stat loggers."
             )
 
-        self.renderer = renderer = renderer_from_config(self.vllm_config)
+        if renderer is None:
+            renderer = renderer_from_config(self.vllm_config)
+        self.renderer = renderer
 
         # Convert EngineInput --> EngineCoreRequest.
         self.input_processor = InputProcessor(self.vllm_config, renderer)
@@ -238,68 +153,18 @@ class AsyncLLM(EngineClient):
         )
 
         # EngineCore (starts the engine in background process).
-        import os as _os
-
-        if _os.environ.get("VLLM_FT_INPROC", "0") == "1":
-            # Free-threading research path: run EngineCore in this process on a
-            # dedicated step thread instead of a subprocess (no ZMQ/msgpack).
-            from vllm.v1.engine.async_inproc_client import AsyncInprocClient
-
-            self.engine_core = AsyncInprocClient(
-                vllm_config=vllm_config,
-                executor_class=executor_class,
-                log_stats=self.log_stats,
-                client_addresses=client_addresses,
-                client_count=client_count,
-                client_index=client_index,
-            )
-            self.input_processor.num_inproc_engines = self.engine_core.num_engines
-        else:
-            self.engine_core = EngineCoreClient.make_async_mp_client(
-                vllm_config=vllm_config,
-                executor_class=executor_class,
-                log_stats=self.log_stats,
-                client_addresses=client_addresses,
-                client_count=client_count,
-                client_index=client_index,
-            )
-
-        # Free-threaded sharded frontend: replace the single OutputProcessor
-        # with N per-engine shards, each on its own handler thread. Requires the
-        # in-process engine client with matching engine count. Off by default.
-        self._ft_sharded = False
-        _shards = int(_os.environ.get("VLLM_FT_FRONTEND_SHARDS", "0") or "0")
-        if _shards > 1 and getattr(self.engine_core, "sharded_frontend", False):
-            if self.engine_core.num_engines != _shards:
-                raise ValueError(
-                    f"VLLM_FT_FRONTEND_SHARDS={_shards} must equal "
-                    f"VLLM_FT_INPROC_ENGINES={self.engine_core.num_engines}."
-                )
-            from vllm.v1.engine.ft_sharded_frontend import ShardedOutputProcessor
-
-            self.output_processor = ShardedOutputProcessor(
-                self.engine_core,
-                renderer.tokenizer,
-                log_stats=self.log_stats,
-                stream_interval=self.vllm_config.scheduler_config.stream_interval,
-                tracing_enabled=tracing_endpoint is not None,
-                num_shards=_shards,
-            )
-            self._ft_sharded = True
+        self.engine_core = engine_core or EngineCoreClient.make_async_mp_client(
+            vllm_config=vllm_config,
+            executor_class=executor_class,
+            log_stats=self.log_stats,
+            client_addresses=client_addresses,
+            client_count=client_count,
+            client_index=client_index,
+        )
 
         # Loggers.
-        self.logger_manager: StatLoggerManager | None = None
-        inproc = _os.environ.get("VLLM_FT_INPROC", "0") == "1"
-        if self.log_stats and inproc:
-            # Shared by all API threads, so the statistics are complete.
-            self.logger_manager = self.engine_core.stat_loggers(
-                vllm_config=vllm_config,
-                engine_idxs=self.engine_core.engine_ranks_managed,
-                custom_stat_loggers=custom_stat_loggers,
-                enable_default_loggers=log_stats,
-                aggregate_engine_logging=aggregate_engine_logging,
-            )
-        elif self.log_stats:
+        self.logger_manager = logger_manager
+        if self.log_stats and logger_manager is None:
             self.logger_manager = StatLoggerManager(
                 vllm_config=vllm_config,
                 engine_idxs=self.engine_core.engine_ranks_managed,
@@ -311,7 +176,6 @@ class AsyncLLM(EngineClient):
             self.logger_manager.log_engine_initialized()
 
         self._client_count = client_count
-        self._writes_stats_log = client_index == 0 or not inproc
 
         self.output_handler: asyncio.Task | None = None
         try:
@@ -321,57 +185,20 @@ class AsyncLLM(EngineClient):
         except RuntimeError:
             pass
 
-        process_wide_ft_profile = (
-            os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
-        )
-        if process_wide_ft_profile and os.environ.get("VLLM_FT_INPROC", "0") != "1":
-            raise ValueError(
-                "VLLM_FT_PROFILE_PROCESS_WIDE=1 requires VLLM_FT_INPROC=1"
-            )
-        if process_wide_ft_profile and (
-            vllm_config.profiler_config.profiler != "torch"
-            or vllm_config.profiler_config.ignore_frontend
-        ):
-            raise ValueError(
-                "VLLM_FT_PROFILE_PROCESS_WIDE=1 requires a Torch profiler "
-                "with ignore_frontend=false"
-            )
-
-        if (
-            inproc
-            and client_count == 1
-            and vllm_config.profiler_config.profiler == "torch"
-            and not vllm_config.profiler_config.ignore_frontend
-        ):
-            # Torch has one profiling session per process: a second one, for the
-            # engines, crashes when both stop.
-            process_wide_ft_profile = True
-        self._ft_process_wide_profile = process_wide_ft_profile
-
-        brokered_process_wide_profile = (
-            process_wide_ft_profile and client_count > 1
-        )
-        if brokered_process_wide_profile:
-            _get_ft_process_wide_profiler_broker()
         if (
             vllm_config.profiler_config.profiler == "torch"
             and not vllm_config.profiler_config.ignore_frontend
-            and not brokered_process_wide_profile
         ):
             profiler_dir = vllm_config.profiler_config.torch_profiler_dir
-            activities = [torch.profiler.ProfilerActivity.CPU]
-            if process_wide_ft_profile:
-                activities.append(torch.profiler.ProfilerActivity.CUDA)
             logger.info(
-                "Torch profiler enabled. AsyncLLM %s traces will be collected under %s",  # noqa: E501
-                "process-wide CPU+CUDA"
-                if process_wide_ft_profile
-                else "CPU",
+                "Torch profiler enabled. AsyncLLM CPU traces will be collected under %s",  # noqa: E501
                 profiler_dir,
             )
             worker_name = f"{socket.gethostname()}_{os.getpid()}.async_llm"
             self.profiler = torch.profiler.profile(
-                activities=activities,
+                activities=[
+                    torch.profiler.ProfilerActivity.CPU,
+                ],
                 with_stack=vllm_config.profiler_config.torch_profiler_with_stack,
                 on_trace_ready=torch.profiler.tensorboard_trace_handler(
                     profiler_dir,
@@ -381,12 +208,6 @@ class AsyncLLM(EngineClient):
             )
         else:
             self.profiler = None
-            if brokered_process_wide_profile:
-                logger.info(
-                    "FT API frontend %d delegates process-wide profiling to "
-                    "the main-thread broker.",
-                    client_index,
-                )
 
     @classmethod
     def from_vllm_config(
@@ -449,15 +270,6 @@ class AsyncLLM(EngineClient):
         """Shutdown, cleaning up the background proc and IPC."""
         shutdown_prometheus()
 
-        if drain := getattr(getattr(self, "engine_core", None), "drain", None):
-            # In-process engines: requests have to end before the threads that
-            # carry their outputs do.
-            drain(timeout)
-            self._wait_for_last_outputs()
-
-        if getattr(self, "_ft_sharded", False):
-            self.output_processor.shutdown()
-
         if renderer := getattr(self, "renderer", None):
             renderer.shutdown()
 
@@ -467,21 +279,6 @@ class AsyncLLM(EngineClient):
         handler = getattr(self, "output_handler", None)
         if handler is not None:
             cancel_task_threadsafe(handler)
-
-    def _wait_for_last_outputs(self, timeout: float = 5.0) -> None:
-        handler = getattr(self, "output_handler", None)
-        if handler is None:
-            return
-        try:
-            if asyncio.get_running_loop() is handler.get_loop():
-                return  # called on the loop that would have to deliver them
-        except RuntimeError:
-            pass
-        deadline = time.monotonic() + timeout
-        while self.output_processor.has_unfinished_requests():
-            if handler.done() or time.monotonic() > deadline:
-                return
-            time.sleep(0.01)
 
     async def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         if not hasattr(self, "_supported_tasks"):
@@ -620,19 +417,10 @@ class AsyncLLM(EngineClient):
         queue: RequestOutputCollector,
     ):
         # Add the request to OutputProcessor (this process).
-        if self._ft_sharded:
-            # Sharded frontend: register in the chosen shard and route the
-            # EngineCoreRequest to the SAME in-process engine.
-            engine_idx = self.output_processor.add_request(
-                request, prompt, parent_req, index, queue
-            )
-            await self.engine_core.add_request_async(request, engine_index=engine_idx)
-        else:
-            self.output_processor.add_request(
-                request, prompt, parent_req, index, queue
-            )
-            # Add the EngineCoreRequest to EngineCore (separate process).
-            await self.engine_core.add_request_async(request)
+        self.output_processor.add_request(request, prompt, parent_req, index, queue)
+
+        # Add the EngineCoreRequest to EngineCore (separate process).
+        await self.engine_core.add_request_async(request)
 
         if self.log_requests:
             logger.info("Added request %s.", request.request_id)
@@ -857,52 +645,11 @@ class AsyncLLM(EngineClient):
             if q is not None:
                 q.close()
 
-    def _ft_shard_error(self, exc: BaseException) -> None:
-        """Mark the sharded-frontend sentinel failed (called from a shard thread)."""
-        fut = self.output_handler
-        loop = getattr(self, "_ft_loop", None)
-        if fut is None or loop is None:
-            return
-
-        def _set():
-            if not fut.done():
-                fut.set_exception(exc)
-
-        loop.call_soon_threadsafe(_set)
-
-    def _ft_record(self, outputs, iteration_stats: IterationStats | None) -> None:
-        """Log one step's statistics (called from a shard thread)."""
-        with self._ft_mm_stats_lock:
-            mm_cache_stats = self.renderer.stat_mm_cache()
-        self.logger_manager.record(
-            engine_idx=outputs.engine_index,
-            scheduler_stats=outputs.scheduler_stats,
-            iteration_stats=iteration_stats,
-            mm_cache_stats=mm_cache_stats,
-        )
-
     def _run_output_handler(self):
         """Background loop: pulls from EngineCore and pushes to AsyncStreams."""
 
         if self.output_handler is not None:
             return
-
-        if self._ft_sharded:
-            # Sharded frontend: N per-engine handler threads run
-            # process_outputs off the event loop. Start the engine step threads
-            # from the loop FIRST (they capture the loop), then the shard
-            # handler threads. A sentinel future keeps is_running() correct.
-            self._ft_loop = asyncio.get_running_loop()
-            self._ft_mm_stats_lock = threading.Lock()
-            self.engine_core.ensure_started()
-            self.output_handler = self._ft_loop.create_future()
-            self.output_processor.start(
-                error_cb=self._ft_shard_error,
-                record=self._ft_record if self.logger_manager else None,
-            )
-            return
-
-        self.output_processor.prepare_threads()
 
         # Ensure that the task doesn't have a circular ref back to the AsyncLLM
         # object, or else it won't be garbage collected and cleaned up properly.
@@ -1158,7 +905,7 @@ class AsyncLLM(EngineClient):
         return self.observability_config.otlp_traces_endpoint is not None
 
     async def do_log_stats(self) -> None:
-        if self.logger_manager and self._writes_stats_log:
+        if self.logger_manager:
             self.logger_manager.log()
 
     async def check_health(self) -> None:
@@ -1167,36 +914,16 @@ class AsyncLLM(EngineClient):
             raise self.dead_error
 
     async def start_profile(self, profile_prefix: str | None = None) -> None:
-        if self._ft_process_wide_profile:
-            await self._control_process_wide_profile(start=True)
-            return
-        coros = []
-        coros.append(self.engine_core.profile_async(True, profile_prefix))
+        coros = [self.engine_core.profile_async(True, profile_prefix)]
         if self.profiler is not None:
             coros.append(asyncio.to_thread(self.profiler.start))
         await asyncio.gather(*coros)
 
     async def stop_profile(self) -> None:
-        if self._ft_process_wide_profile:
-            await self._control_process_wide_profile(start=False)
-            return
-        coros = []
-        coros.append(self.engine_core.profile_async(False))
+        coros = [self.engine_core.profile_async(False)]
         if self.profiler is not None:
             coros.append(asyncio.to_thread(self.profiler.stop))
         await asyncio.gather(*coros)
-
-    async def _control_process_wide_profile(self, *, start: bool) -> None:
-        if self._client_count > 1:
-            broker = _get_ft_process_wide_profiler_broker()
-            await broker.control(start=start)
-        elif self.profiler is not None:
-            if start:
-                self.profiler.start()
-            else:
-                self.profiler.stop()
-        else:
-            raise RuntimeError("FT process-wide profiler is unavailable.")
 
     async def reset_mm_cache(self) -> None:
         await self.renderer.clear_mm_cache_async()

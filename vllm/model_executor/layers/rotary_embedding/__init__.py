@@ -79,6 +79,7 @@ def get_rope(
         rope_parameters_args,
         dual_chunk_attention_args,
         dtype,
+        torch.empty(0).device,  # the GPU of this engine, others can share the process
     )
     if key in _ROPE_DICT:
         return _ROPE_DICT[key]

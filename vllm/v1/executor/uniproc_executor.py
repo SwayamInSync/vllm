@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
-import sys
-import threading
-import time
-from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
 from functools import cached_property
@@ -27,36 +23,10 @@ from vllm.v1.worker.worker_base import WorkerWrapperBase
 logger = init_logger(__name__)
 
 
-# Asking the GPU more often slows the thread that launches kernels meanwhile.
-_QUERY_INTERVAL_S = 20e-6
-
-
-def _get_output(
-    output: AsyncModelRunnerOutput, while_waiting: Callable[[], None] | None
-) -> ModelRunnerOutput:
-    """Wait for the step and call ``while_waiting`` until it is done."""
-    if while_waiting is not None:
-        event = getattr(output, "copy_event", None) or getattr(
-            output, "async_copy_ready_event", None
-        )
-        while event is not None and not event.query():
-            next_query = time.perf_counter() + _QUERY_INTERVAL_S
-            while_waiting()
-            while time.perf_counter() < next_query:
-                while_waiting()
-    return output.get_output()
-
-
 class AsyncOutputFuture(Future):
-    def __init__(
-        self,
-        async_output: AsyncModelRunnerOutput,
-        single_value: bool,
-        while_waiting: Callable[[], None] | None = None,
-    ):
+    def __init__(self, async_output: AsyncModelRunnerOutput, single_value: bool):
         self.async_output = async_output
         self.single_value = single_value
-        self.while_waiting = while_waiting
         super().__init__()
 
     def result(self, timeout=None):
@@ -65,87 +35,7 @@ class AsyncOutputFuture(Future):
 
         if not super().done():
             try:
-                output = _get_output(self.async_output, self.while_waiting)
-                self.set_result(output if self.single_value else [output])
-            except Exception as e:
-                self.set_exception(e)
-        return super().result()
-
-
-class ModelThread:
-    """Runs submitted calls in order on one thread.
-
-    The thread keeps polling for a while after each call instead of sleeping:
-    waking a sleeping core that has clocked down made the next forward pass up
-    to 1.7x slower.
-    """
-
-    def __init__(self, name: str):
-        gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
-        poll_ms = float(os.environ.get("VLLM_FT_MODEL_THREAD_POLL_MS", "50"))
-        self._poll_s = 0.0 if gil_enabled else poll_ms / 1e3
-        self._calls: deque = deque()
-        self._ready = threading.Condition()
-        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
-        self._thread.start()
-
-    def submit(self, fn: Callable, *args: Any) -> Future:
-        future: Future = Future()
-        self._put((future, fn, args))
-        return future
-
-    def shutdown(self) -> None:
-        self._put(None)
-        self._thread.join()
-
-    def _put(self, call: tuple | None) -> None:
-        with self._ready:
-            self._calls.append(call)
-            self._ready.notify()
-
-    def _wait(self) -> None:
-        deadline = time.perf_counter() + self._poll_s
-        while not self._calls:
-            if time.perf_counter() >= deadline:
-                with self._ready:
-                    while not self._calls:
-                        self._ready.wait()
-
-    def _run(self) -> None:
-        while True:
-            self._wait()
-            call = self._calls.popleft()
-            if call is None:
-                return
-            future, fn, args = call
-            try:
-                future.set_result(fn(*args))
-            except BaseException as exc:  # noqa: BLE001 - raised by result()
-                future.set_exception(exc)
-            del call, future, fn, args
-
-
-class ModelThreadFuture(Future):
-    def __init__(
-        self,
-        inner: Future,
-        single_value: bool,
-        while_waiting: Callable[[], None] | None = None,
-    ):
-        self.inner = inner
-        self.single_value = single_value
-        self.while_waiting = while_waiting
-        super().__init__()
-
-    def result(self, timeout=None):
-        if timeout is not None:
-            raise RuntimeError("timeout not implemented")
-
-        if not super().done():
-            try:
-                output = self.inner.result()
-                if isinstance(output, AsyncModelRunnerOutput):
-                    output = _get_output(output, self.while_waiting)
+                output = self.async_output.get_output()
                 self.set_result(output if self.single_value else [output])
             except Exception as e:
                 self.set_exception(e)
@@ -153,22 +43,8 @@ class ModelThreadFuture(Future):
 
 
 class UniProcExecutor(Executor):
-    # Called again and again while a thread waits for the GPU to end a step.
-    while_waiting: Callable[[], None] | None = None
-
     def _init_executor(self) -> None:
         """Initialize the worker and load the model."""
-        self.model_thread: ModelThread | None = None
-        if os.environ.get("VLLM_FT_MODEL_THREAD", "0") == "1":
-            if self.vllm_config.speculative_config is not None:
-                raise ValueError("VLLM_FT_MODEL_THREAD does not support speculative decoding")
-            device = str(self.vllm_config.device_config.device).replace(":", "")
-            self.model_thread = ModelThread(f"ft-model-{device}")
-            self.model_thread.submit(self._init_worker_and_model).result()
-        else:
-            self._init_worker_and_model()
-
-    def _init_worker_and_model(self) -> None:
         self.driver_worker = WorkerWrapperBase(rpc_rank=0)
         distributed_init_method, rank, local_rank = self._distributed_args()
         kwargs = dict(
@@ -213,15 +89,6 @@ class UniProcExecutor(Executor):
         if kwargs is None:
             kwargs = {}
 
-        if self.model_thread is not None:
-            inner = self.model_thread.submit(
-                run_method, self.driver_worker, method, args, kwargs
-            )
-            if non_block:
-                return ModelThreadFuture(inner, single_value, self.while_waiting)
-            result = inner.result()
-            return result if single_value else [result]
-
         if not non_block:
             result = run_method(self.driver_worker, method, args, kwargs)
             return result if single_value else [result]
@@ -229,7 +96,7 @@ class UniProcExecutor(Executor):
         try:
             result = run_method(self.driver_worker, method, args, kwargs)
             if isinstance(result, AsyncModelRunnerOutput):
-                return AsyncOutputFuture(result, single_value, self.while_waiting)
+                return AsyncOutputFuture(result, single_value)
             future = Future[Any]()
             future.set_result(result if single_value else [result])
         except Exception as e:
@@ -272,12 +139,7 @@ class UniProcExecutor(Executor):
 
     def shutdown(self) -> None:
         if worker := self.driver_worker:
-            if self.model_thread is not None:
-                self.model_thread.submit(worker.shutdown).result()
-            else:
-                worker.shutdown()
-        if self.model_thread is not None:
-            self.model_thread.shutdown()
+            worker.shutdown()
 
     @classmethod
     def supports_async_scheduling(cls) -> bool:

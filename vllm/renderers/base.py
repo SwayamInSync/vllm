@@ -30,12 +30,6 @@ from vllm.inputs import (
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY as mm_registry
 from vllm.multimodal.cache import BaseMultiModalProcessorCache
-from vllm.multimodal.ft_shared import (
-    get_mm_executor,
-    needs_warmup,
-    prepare_threads,
-    share_processor,
-)
 from vllm.multimodal.parse import (
     MultiModalDataItems,
     MultiModalUUIDItems,
@@ -44,17 +38,13 @@ from vllm.multimodal.parse import (
 from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.multimodal.processing import ProcessorInputs as MMProcessorInputs
 from vllm.multimodal.registry import MultiModalTimingRegistry
-from vllm.tokenizers import TokenizerLike
-from vllm.utils.async_utils import (
-    AsyncMicrobatchTokenizer,
-    make_async,
-)
+from vllm.tokenizers import TokenizerLike, maybe_make_thread_pool
+from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
 from .embed_utils import safe_load_prompt_embeds
-from .ft_encode_pool import EncodePool
 from .inputs import (
     DictPrompt,
     EncoderDecoderDictPrompt,
@@ -89,20 +79,30 @@ class BaseRenderer(ABC, Generic[_T]):
 
         self.tokenizer = tokenizer
 
-        # Shared thread pool executor for blocking tokenizer and
-        # multimodal preprocessing operations.  The multimodal processor
-        # receives a deep-copied tokenizer (see #36557) so it is safe to
-        # run tokenization and MM preprocessing concurrently.
-        pool_workers = config.model_config.renderer_num_workers
-        self._executor = ThreadPoolExecutor(max_workers=pool_workers)
+        # Thread pool executors for blocking tokenizer and multimodal
+        # preprocessing operations, which keep the asyncio event loop
+        # responsive under concurrent load.
+        layout = getattr(config, "threaded_layout", None)  # not in mock configs
+        if layout is not None:
+            # This renderer works for all API servers of the process. A text
+            # prompt does not wait for the pictures of others.
+            self._tokenizer_threads = layout.tokenizer_threads
+            self._executor = ThreadPoolExecutor(
+                self._tokenizer_threads, thread_name_prefix="tokenizer"
+            )
+            self._mm_executor: Executor = ThreadPoolExecutor(
+                layout.mm_threads, thread_name_prefix="multi-modal"
+            )
+            threads = layout.tokenizer_threads + layout.mm_threads
+        else:
+            self._tokenizer_threads = config.model_config.renderer_num_workers
+            self._executor = ThreadPoolExecutor(max_workers=self._tokenizer_threads)
+            self._mm_executor = self._executor
+            threads = self._tokenizer_threads
 
-        # Multimodal preprocessing is always offloaded to the thread pool
-        # to keep the asyncio event loop responsive under concurrent load.
-        self._mm_executor: Executor = self._executor
-
-        # Lazy initialization since offline LLM doesn't use async
-        self._async_tokenizer: AsyncMicrobatchTokenizer | None = None
-        self._encode_pool: EncodePool | None = None
+        # Offloading tokenizer encode & decode to thread pool.
+        self._async_tokenizer_encode = make_async(self._encode, executor=self._executor)
+        self._async_tokenizer_decode = make_async(self._decode, executor=self._executor)
 
         self.mm_processor: BaseMultiModalProcessor | None = None
         self._readonly_mm_processor: BaseMultiModalProcessor | None = None
@@ -111,30 +111,20 @@ class BaseRenderer(ABC, Generic[_T]):
         self._clear_mm_cache_async = make_async(
             self.clear_mm_cache, executor=self._executor
         )
-        # Threads of one process prepare inputs for each other's API servers.
-        shared_mm_executor = get_mm_executor()
         self._process_multimodal_async = make_async(
-            self._process_multimodal,
-            executor=shared_mm_executor or self._mm_executor,
+            self._process_multimodal, executor=self._mm_executor
         )
         if mm_registry.supports_multimodal_inputs(config.model_config):
+            mm_processor_cache = mm_registry.processor_cache_from_config(config)
 
-            def create_processor(tokenizer, cache):
-                with set_default_torch_num_threads():
-                    return mm_registry.create_processor(
-                        config.model_config, tokenizer=tokenizer, cache=cache
-                    )
-
-            if shared_mm_executor is not None:
-                self.mm_processor = share_processor(
-                    config.model_config, self.tokenizer, create_processor
-                )
-            else:
-                self.mm_processor = create_processor(
-                    self.tokenizer, mm_registry.processor_cache_from_config(config)
+            with set_default_torch_num_threads():
+                self.mm_processor = mm_registry.create_processor(
+                    config.model_config,
+                    tokenizer=self.tokenizer,
+                    cache=mm_processor_cache,
                 )
 
-            if self.mm_processor.cache:
+            if mm_processor_cache:
                 self._mm_cache_stats = MultiModalCacheStats()
 
             # A second processor with its own processor-only cache.
@@ -142,16 +132,11 @@ class BaseRenderer(ABC, Generic[_T]):
             # requests don't pollute the sender cache.
             ro_cache = mm_registry.processor_only_cache_from_config(config)
             if ro_cache is not None:
-                if shared_mm_executor is not None:
-                    self._readonly_mm_processor = share_processor(
+                with set_default_torch_num_threads():
+                    self._readonly_mm_processor = mm_registry.create_processor(
                         config.model_config,
-                        self.tokenizer,
-                        create_processor,
-                        readonly=True,
-                    )
-                else:
-                    self._readonly_mm_processor = create_processor(
-                        self.tokenizer, ro_cache
+                        tokenizer=self.tokenizer,
+                        cache=ro_cache,
                     )
 
             # This is used to generate internal request ID for MM processing
@@ -161,6 +146,13 @@ class BaseRenderer(ABC, Generic[_T]):
                 config.observability_config
             )
 
+        # The Rust tokenizers behind the HF ones keep the truncation of a call as
+        # a setting, so calls at the same time could use another prompt's limit.
+        # The multimodal processor holds the same tokenizer. It can add tokens
+        # while it is created, so this comes last.
+        if self.tokenizer is not None:
+            maybe_make_thread_pool(self.tokenizer, threads + 1)
+
     def get_tokenizer(self) -> _T:
         tokenizer = self.tokenizer
         if tokenizer is None:
@@ -168,13 +160,11 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return tokenizer
 
-    def get_async_tokenizer(self) -> AsyncMicrobatchTokenizer:
-        if self._async_tokenizer is None:
-            self._async_tokenizer = AsyncMicrobatchTokenizer(
-                self.get_tokenizer(), executor=self._executor
-            )
+    def _decode(self, *args, **kwargs):
+        return self.get_tokenizer().decode(*args, **kwargs)
 
-        return self._async_tokenizer
+    def _encode(self, *args, **kwargs):
+        return self.get_tokenizer().encode(*args, **kwargs)
 
     def get_mm_processor(self) -> "BaseMultiModalProcessor":
         if self.mm_processor is None:
@@ -204,6 +194,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         with self._mm_cache_stats_lock:
             mm_cache_stats = self._mm_cache_stats
+
             if mm_processor_cache and mm_cache_stats:
                 delta = mm_processor_cache.make_stats(delta=True)
                 mm_cache_stats.record(delta.total, delta.hits)
@@ -213,8 +204,9 @@ class BaseRenderer(ABC, Generic[_T]):
         if mm_processor_cache is not None:
             mm_processor_cache.clear_cache()
 
-        if self._mm_cache_stats is not None:
-            self._mm_cache_stats.reset = True
+        with self._mm_cache_stats_lock:
+            if self._mm_cache_stats is not None:
+                self._mm_cache_stats.reset = True
 
     @staticmethod
     def _clear_processor_cache(
@@ -272,20 +264,19 @@ class BaseRenderer(ABC, Generic[_T]):
         except Exception:
             logger.warning("Chat template warmup failed", exc_info=True)
 
-        if needs_warmup(self.mm_processor):
+        if self.mm_processor:
             try:
                 logger.debug("Warming up multi-modal processing...")
                 self._warmup_mm_processor(
                     self.mm_processor,
                     log_prefix="Multi-modal",
                 )
-                prepare_threads(self.mm_processor)
             except Exception:
                 logger.warning("Multi-modal warmup failed")
             finally:
                 self.clear_mm_cache()
 
-        if needs_warmup(self._readonly_mm_processor):
+        if self._readonly_mm_processor is not None:
             try:
                 logger.debug("Warming up readonly multi-modal processing...")
                 self._warmup_mm_processor(
@@ -444,15 +435,10 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt: TextPrompt,
         params: TokenizeParams,
     ) -> TokensPrompt:
-        encode_kwargs = params.get_encode_kwargs()
-        if self._encode_pool is not None:
-            prompt_token_ids = await self._encode_pool.encode(
-                self._encode_tokenizer, prompt["prompt"], encode_kwargs
-            )
-        else:
-            prompt_token_ids = await self.get_async_tokenizer().encode(
-                prompt["prompt"], **encode_kwargs
-            )
+        prompt_token_ids = await self._async_tokenizer_encode(
+            prompt["prompt"],
+            **params.get_encode_kwargs(),
+        )
 
         return TokensPrompt(prompt_token_ids=prompt_token_ids, **prompt)
 
@@ -463,8 +449,9 @@ class BaseRenderer(ABC, Generic[_T]):
         return prompt
 
     async def _detokenize_prompt_async(self, prompt: TokensPrompt) -> TokensPrompt:
-        tokenizer = self.get_async_tokenizer()
-        prompt["prompt"] = await tokenizer.decode(prompt["prompt_token_ids"])
+        prompt["prompt"] = await self._async_tokenizer_decode(
+            prompt["prompt_token_ids"]
+        )
 
         return prompt
 
@@ -612,9 +599,25 @@ class BaseRenderer(ABC, Generic[_T]):
         prompts: Sequence[DictPrompt],
         params: TokenizeParams,
     ) -> list[TokPrompt]:
-        return await asyncio.gather(
-            *(self.tokenize_prompt_async(prompt, params) for prompt in prompts)
-        )
+        if len(prompts) == 1:
+            return [await self.tokenize_prompt_async(prompts[0], params)]
+
+        # A request with many prompts keeps all threads busy, but has no more than
+        # that waiting for them. The prompts of others come next.
+        slots = asyncio.Semaphore(2 * self._tokenizer_threads)
+
+        async def tokenize(prompt: DictPrompt) -> TokPrompt:
+            async with slots:
+                return await self.tokenize_prompt_async(prompt, params)
+
+        tasks = [asyncio.ensure_future(tokenize(prompt)) for prompt in prompts]
+        try:
+            return await asyncio.gather(*tasks)
+        except BaseException:
+            # If one prompt is refused, nobody waits for the others.
+            for task in tasks:
+                task.cancel()
+            raise
 
     # Step 3: Add extra keys to the prompts
     def _apply_prompt_extras(

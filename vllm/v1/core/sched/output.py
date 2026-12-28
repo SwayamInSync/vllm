@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from copy import copy
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
@@ -50,10 +51,17 @@ class NewRequestData:
         block_ids: tuple[list[int], ...],
         prefill_token_ids: list[int] | None = None,
     ) -> "NewRequestData":
+        prompt_token_ids, mm_features = request.prompt_token_ids, request.mm_features
+        if request.resumable:
+            # A streaming input session extends these lists while the model runner,
+            # which can be on another thread, still reads them.
+            prompt_token_ids = copy(prompt_token_ids)
+            mm_features = copy(mm_features)
+            prefill_token_ids = copy(prefill_token_ids)
         return cls(
             req_id=request.request_id,
-            prompt_token_ids=request.prompt_token_ids,
-            mm_features=request.mm_features,
+            prompt_token_ids=prompt_token_ids,
+            mm_features=mm_features,
             sampling_params=request.sampling_params,
             pooling_params=request.pooling_params,
             block_ids=block_ids,

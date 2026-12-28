@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import argparse
-import os
 import signal
 import time
 
@@ -17,7 +16,6 @@ from vllm.entrypoints.openai.dp_supervisor import (
     run_dp_supervisor,
 )
 from vllm.entrypoints.utils import VLLM_SUBCMD_PARSER_EPILOG
-from vllm.ft_config import configure_serving
 from vllm.logger import init_logger
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -26,6 +24,7 @@ from vllm.v1.engine.utils import CoreEngineProcManager, launch_core_engines
 from vllm.v1.executor import Executor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
+from vllm.v1.threaded.layout import choose_threaded_layout
 from vllm.v1.utils import (
     APIServerProcessManager,
     RustFrontendProcessManager,
@@ -43,16 +42,6 @@ Search by using: `--help=<ConfigGroup>` to explore options by section (e.g.,
 """
 
 
-def _validate_ft_frontend_mode(*, multi_port: bool, rust_frontend: bool) -> None:
-    if os.environ.get("VLLM_FT_INPROC", "0") != "1":
-        return
-    if multi_port or rust_frontend:
-        raise ValueError(
-            "VLLM_FT_INPROC keeps the engines in this process, so multi-port "
-            "and Rust frontend launch modes cannot reach them."
-        )
-
-
 class ServeSubcommand(CLISubcommand):
     """The `serve` subcommand for the vLLM CLI."""
 
@@ -63,8 +52,6 @@ class ServeSubcommand(CLISubcommand):
         # If model is specified in CLI (as positional arg), it takes precedence
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
-
-        configure_serving(args)
 
         if getattr(args, "grpc", False):
             from vllm.entrypoints.grpc_server import serve_grpc
@@ -150,29 +137,20 @@ class ServeSubcommand(CLISubcommand):
             )
             args.api_server_count = 1
 
-        _validate_ft_frontend_mode(
-            multi_port=is_multi_port,
-            rust_frontend=bool(envs.VLLM_RUST_FRONTEND_PATH),
-        )
-
         if is_multi_port:
             run_dp_supervisor(args)
         elif args.api_server_count < 1:
             run_headless(args)
+        elif layout := choose_threaded_layout(args):
+            from vllm.v1.threaded.server import run_threaded_server
+
+            run_threaded_server(args, layout)
         elif args.api_server_count > 1 or envs.VLLM_RUST_FRONTEND_PATH:
             run_multi_api_server(args)
         else:
             # Single API server (this process).
             args.api_server_count = None
-            ft_api_threads = int(os.getenv("VLLM_FT_API_THREADS", "1") or "1")
-            if ft_api_threads > 1:
-                from vllm.entrypoints.openai.ft_threaded_api_server import (
-                    run_ft_threaded_api_server,
-                )
-
-                run_ft_threaded_api_server(args)
-            else:
-                uvloop.run(run_server(args))
+            uvloop.run(run_server(args))
 
     def validate(self, args: argparse.Namespace) -> None:
         validate_parsed_serve_args(args)

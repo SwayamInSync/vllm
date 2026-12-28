@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
 import threading
 from collections import defaultdict
 from collections.abc import Mapping
@@ -18,6 +17,7 @@ from .cache import (
     MultiModalProcessorOnlyCache,
     MultiModalProcessorSenderCache,
     MultiModalReceiverCache,
+    SharedProcessorCache,
     ShmObjectStoreReceiverCache,
     ShmObjectStoreSenderCache,
 )
@@ -280,11 +280,10 @@ class MultiModalRegistry:
             return None
 
         # Check if IPC caching is supported.
-        # In-process engines get the data by reference, so there is nothing to save
-        # and a mirrored cache could only go out of step.
+        # Engines in the same process get the data by reference anyway.
         parallel_config = vllm_config.parallel_config
         is_ipc_supported = (
-            os.environ.get("VLLM_FT_INPROC", "0") != "1"
+            vllm_config.threaded_layout is None
             and parallel_config._api_process_count == 1
             and (
                 parallel_config.data_parallel_size == 1
@@ -307,6 +306,11 @@ class MultiModalRegistry:
         if cache_type is None:
             return None
         elif cache_type == "processor_only":
+            if layout := vllm_config.threaded_layout:
+                # As large as the caches of that many processes.
+                return SharedProcessorCache(
+                    vllm_config.model_config, layout.api_servers
+                )
             return MultiModalProcessorOnlyCache(vllm_config.model_config)
         elif cache_type == "lru":
             return MultiModalProcessorSenderCache(vllm_config.model_config)
@@ -324,6 +328,8 @@ class MultiModalRegistry:
         if cache_type is None:
             return None
 
+        if vllm_config.threaded_layout is not None:
+            return SharedProcessorCache(vllm_config.model_config)
         return MultiModalProcessorOnlyCache(vllm_config.model_config)
 
     def engine_receiver_cache_from_config(

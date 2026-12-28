@@ -8,9 +8,7 @@ import multiprocessing.forkserver as forkserver
 import os
 import signal
 import socket
-import sys
 import tempfile
-import threading
 import warnings
 from argparse import Namespace
 from collections.abc import AsyncIterator
@@ -56,7 +54,6 @@ from vllm.entrypoints.utils import (
     log_version_and_model,
     process_lora_modules,
 )
-from vllm.ft_config import configure_serving
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.tasks import POOLING_TASKS, SupportedTask
@@ -256,11 +253,6 @@ def build_app(
         allow_methods=args.allowed_methods,
         allow_headers=args.allowed_headers,
     )
-
-    if int(os.getenv("VLLM_FT_INPROC_ENGINES", "1") or "1") > 1:
-        from vllm.v1.engine.async_inproc_client import SpreadPrompts
-
-        app.add_middleware(SpreadPrompts)
 
     app.exception_handler(HTTPException)(http_exception_handler)
     app.exception_handler(RequestValidationError)(validation_exception_handler)
@@ -582,7 +574,6 @@ async def build_and_serve(
     listen_address: str,
     sock: socket.socket,
     args: Namespace,
-    startup_barrier: threading.Barrier | None = None,
     **uvicorn_kwargs,
 ) -> asyncio.Task:
     """Build FastAPI app, initialize state, and start serving.
@@ -622,7 +613,6 @@ async def build_and_serve(
         ssl_ciphers=args.ssl_ciphers,
         h11_max_incomplete_event_size=args.h11_max_incomplete_event_size,
         h11_max_header_count=args.h11_max_header_count,
-        startup_barrier=startup_barrier,
         **uvicorn_kwargs,
     )
 
@@ -724,17 +714,5 @@ if __name__ == "__main__":
     parser = make_arg_parser(parser)
     args = parser.parse_args()
     validate_parsed_serve_args(args)
-    configure_serving(args)
 
-    ft_api_threads = int(os.getenv("VLLM_FT_API_THREADS", "1") or "1")
-    if ft_api_threads > 1:
-        sys.modules.setdefault(
-            "vllm.entrypoints.openai.api_server", sys.modules[__name__]
-        )
-        from vllm.entrypoints.openai.ft_threaded_api_server import (
-            run_ft_threaded_api_server,
-        )
-
-        run_ft_threaded_api_server(args)
-    else:
-        uvloop.run(run_server(args))
+    uvloop.run(run_server(args))

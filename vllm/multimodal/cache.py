@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import operator
 import sys
+import threading
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from multiprocessing.synchronize import Lock as LockType
 from typing import TYPE_CHECKING, Generic, TypeAlias, TypeVar, cast
 
@@ -265,13 +266,6 @@ class BaseMultiModalProcessorCache(
 ):
     """The required interface for caches on P0."""
 
-    lock: AbstractContextManager = nullcontext()
-    """Held from finding an item in the cache until it is taken out."""
-
-    def peek_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
-        """The cached item, if other threads can evict it before it is used."""
-        return None
-
     @abstractmethod
     def is_cached_item(self, mm_hash: str) -> bool:
         """
@@ -306,6 +300,10 @@ class BaseMultiModalProcessorCache(
     def close(self) -> None:
         """Close the underlying cache, if needed."""
         pass
+
+    def open_view(self) -> AbstractContextManager["BaseMultiModalProcessorCache"]:
+        """The cache as it is seen while one prompt is prepared."""
+        return nullcontext(self)
 
     @abstractmethod
     def touch_sender_cache_item(self, mm_hash: str) -> None:
@@ -382,6 +380,124 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
     @override
     def make_stats(self, *, delta: bool = False) -> CacheInfo:
         return self._cache.stat(delta=delta)
+
+
+class SharedProcessorCache(MultiModalProcessorOnlyCache):
+    """MultiModalProcessorOnlyCache for several threads that prepare prompts.
+
+    A thread uses it through a view, which keeps the items it has found: another
+    thread can evict them before the prompt is complete. If several prompts bring the
+    same new item, the first one prepares it and the others wait for that."""
+
+    def __init__(self, model_config: "ModelConfig", size_factor: int = 1) -> None:
+        super().__init__(model_config)
+
+        self._cache = MultiModalCache.get_lru_cache(
+            model_config.get_multimodal_config().mm_processor_cache_gb * size_factor,
+            MultiModalProcessorCacheItem,
+        )
+        self.changed = threading.Condition(threading.RLock())
+        self.in_preparation: set[str] = set()
+
+    @override
+    @contextmanager
+    def open_view(self) -> Iterator[BaseMultiModalProcessorCache]:
+        view = _SharedProcessorCacheView(self)
+        try:
+            yield view
+        finally:
+            view.close()
+
+    @override
+    def is_cached_item(self, mm_hash: str) -> bool:
+        with self.changed:
+            return super().is_cached_item(mm_hash)
+
+    @override
+    def get_and_update_item(
+        self,
+        mm_item: MultiModalProcessorCacheInItem,
+        mm_hash: str,
+    ) -> MultiModalProcessorCacheOutItem:
+        with self.changed:
+            return super().get_and_update_item(mm_item, mm_hash)
+
+    @override
+    def touch_sender_cache_item(self, mm_hash: str) -> None:
+        with self.changed:
+            super().touch_sender_cache_item(mm_hash)
+
+    @override
+    def clear_cache(self) -> None:
+        with self.changed:
+            super().clear_cache()
+
+    @override
+    def make_stats(self, *, delta: bool = False) -> CacheInfo:
+        with self.changed:
+            return super().make_stats(delta=delta)
+
+
+class _SharedProcessorCacheView(BaseMultiModalProcessorCache):
+    """A SharedProcessorCache as one prompt sees it."""
+
+    def __init__(self, cache: SharedProcessorCache) -> None:
+        super().__init__()
+
+        self._cache = cache
+        self._found: dict[str, MultiModalProcessorCacheInItem] = {}
+        self._preparing: set[str] = set()
+
+    def close(self) -> None:
+        self._stop_preparing(self._preparing)
+
+    def _stop_preparing(self, mm_hashes: Iterable[str]) -> None:
+        with self._cache.changed:
+            self._cache.in_preparation.difference_update(mm_hashes)
+            self._cache.changed.notify_all()
+
+    @override
+    def is_cached_item(self, mm_hash: str) -> bool:
+        cache = self._cache
+        with cache.changed:
+            # Waiting while others wait for this prompt could go in a circle.
+            while mm_hash in cache.in_preparation and not self._preparing:
+                cache.changed.wait()
+
+            if cache.is_cached_item(mm_hash):
+                item = cache._cache.__getitem__(mm_hash, update_info=False)
+                self._found[mm_hash] = item.item, item.prompt_updates
+                return True
+
+            if mm_hash not in cache.in_preparation:
+                cache.in_preparation.add(mm_hash)
+                self._preparing.add(mm_hash)
+            return False
+
+    @override
+    def get_and_update_item(
+        self,
+        mm_item: MultiModalProcessorCacheInItem,
+        mm_hash: str,
+    ) -> MultiModalProcessorCacheOutItem:
+        # An item that was evicted in the meantime is stored again.
+        item = mm_item if mm_item is not None else self._found[mm_hash]
+        result = self._cache.get_and_update_item(item, mm_hash)
+        if mm_hash in self._preparing:
+            self._stop_preparing([mm_hash])
+        return result
+
+    @override
+    def touch_sender_cache_item(self, mm_hash: str) -> None:
+        self._cache.touch_sender_cache_item(mm_hash)
+
+    @override
+    def clear_cache(self) -> None:
+        self._cache.clear_cache()
+
+    @override
+    def make_stats(self, *, delta: bool = False) -> CacheInfo:
+        return self._cache.make_stats(delta=delta)
 
 
 class MultiModalProcessorSenderCache(BaseMultiModalProcessorCache):

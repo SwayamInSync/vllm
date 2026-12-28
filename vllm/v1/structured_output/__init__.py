@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 import multiprocessing
-import os
-import sys
+import threading
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING
@@ -57,23 +56,12 @@ class StructuredOutputManager:
             != "external_launcher"
         )
 
+        self._backend_lock = threading.Lock()
         self._grammar_bitmask: torch.Tensor | None = None
-        self._copy_bitmask = os.environ.get("VLLM_FT_MODEL_THREAD", "0") == "1"
         self._full_mask = torch.tensor(-1, dtype=torch.int32)
 
         max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
         self.fill_bitmask_parallel_threshold = 128
-        # Free-threading: xgrammar's per-step ``fill_next_token_bitmask`` is
-        # GIL-bound (microsecond C++ calls that do not release the GIL), so the
-        # parallel-fill path in ``grammar_bitmask`` is a pessimization under a
-        # GIL build but a large (measured 3.5-7x) win under free-threading.
-        # ``VLLM_FT_FILLMASK_THRESHOLD`` lets the thread pool engage at smaller
-        # batch sizes; it is honored only when the GIL is actually disabled, so
-        # stock GIL builds keep their existing behavior unchanged.
-        _ft_thresh = os.environ.get("VLLM_FT_FILLMASK_THRESHOLD", "")
-        _gil_on = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
-        if _ft_thresh and not _gil_on:
-            self.fill_bitmask_parallel_threshold = max(0, int(_ft_thresh))
         if self.fill_bitmask_parallel_threshold < max_batch_size:
             self.fill_bitmask_parallel_batch_size = 16
             # Use:
@@ -136,6 +124,17 @@ class StructuredOutputManager:
                 and request.sampling_params.structured_outputs is not None
             )
 
+        # The requests of an engine can be prepared on several threads.
+        with self._backend_lock:
+            self._init_backend(request)
+
+        if self._use_async_grammar_compilation:
+            grammar = self.executor.submit(self._create_grammar, request)
+        else:
+            grammar = self._create_grammar(request)  # type: ignore[assignment]
+        request.structured_output_request.grammar = grammar  # type: ignore[assignment]
+
+    def _init_backend(self, request: "Request") -> None:
         # Initialize the backend the first time it is needed.
         #
         # NOTE: We only support a single backend. We do NOT support different
@@ -177,12 +176,6 @@ class StructuredOutputManager:
                 )
             else:
                 raise ValueError(f"Unsupported structured output backend: {backend}")
-
-        if self._use_async_grammar_compilation:
-            grammar = self.executor.submit(self._create_grammar, request)
-        else:
-            grammar = self._create_grammar(request)  # type: ignore[assignment]
-        request.structured_output_request.grammar = grammar  # type: ignore[assignment]
 
     def _create_grammar(self, request: "Request") -> StructuredOutputGrammar:
         key = request.structured_output_request.structured_output_key  # type: ignore[union-attr]
@@ -311,9 +304,7 @@ class StructuredOutputManager:
         # After finishing with the xgrammar operations, we convert to
         # np.ndarray, because that is much more efficient for serialization
         # and deserialization when sending this to the GPU workers.
-        bitmask = bitmask_tensor.numpy()
-        # The model thread may still read this mask when the next one is filled.
-        return bitmask.copy() if self._copy_bitmask else bitmask
+        return bitmask_tensor.numpy()
 
     def should_fill_bitmask(self, request: "Request") -> bool:
         # NOTE (Hanchen) if enable_in_reasoning is True, it means that
