@@ -6,6 +6,7 @@ import sys
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.logger import init_logger
 from vllm.renderers import BaseRenderer
+from vllm.tokenizers.hf import copy_with_own_vocabulary
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.async_utils import cancel_task_threadsafe
 from vllm.v1.engine import EngineCoreOutputs
@@ -68,7 +69,7 @@ class ThreadedAsyncLLM(AsyncLLM):
 
     def _create_output_processor(self) -> OutputProcessor:
         return OutputProcessor(
-            self.renderer.tokenizer,
+            copy_with_own_vocabulary(self.renderer.tokenizer),
             log_stats=self.log_stats,
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=self.observability_config.otlp_traces_endpoint is not None,

@@ -5,6 +5,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -223,8 +224,11 @@ class ThreadedOutputProcessor:
         self._groups: dict[str, AnswerGroup] = {}
         # Shared, because the children of a request can be on several threads.
         self._parent_requests: dict[str, ParentRequest] = {}
-        for engine in client.engine_ranks_managed:
-            processor = create_processor()
+        engines = client.engine_ranks_managed
+        # At once, because each of them copies the tokenizer.
+        with ThreadPoolExecutor(len(engines)) as pool:
+            processors = list(pool.map(lambda _: create_processor(), engines))
+        for engine, processor in zip(engines, processors):
             processor.parent_requests = self._parent_requests
             client.output_threads.append(
                 OutputThread(

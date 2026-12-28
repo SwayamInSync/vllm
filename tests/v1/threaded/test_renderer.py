@@ -25,7 +25,12 @@ from vllm.renderers import base as renderer_module
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import TokenizeParams
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
-from vllm.tokenizers.hf import _copy_for_one_thread, get_cached_tokenizer
+from vllm.tokenizers.hf import (
+    _copy_for_one_thread,
+    copy_with_own_vocabulary,
+    get_cached_tokenizer,
+    maybe_make_thread_pool,
+)
 
 GIB = 1 << 30
 
@@ -153,6 +158,18 @@ def test_a_copy_for_a_thread_has_its_own_settings(model):
     assert len(copy(text, truncation=True, max_length=2).input_ids) == 2
     assert original._tokenizer.truncation is None
     assert copy.get_vocab() == original.get_vocab()
+
+
+def test_an_output_thread_shares_no_vocabulary():
+    pool = get_cached_tokenizer(word_tokenizer())
+    maybe_make_thread_pool(pool, 2)
+    light, own = _copy_for_one_thread(pool.original), copy_with_own_vocabulary(pool)
+    assert own.encode("w1 w0") == pool.encode("w1 w0") and own.decode([3]) == "w3"
+    pool._tokenizer.model.unk_token = "w5"
+    assert light._tokenizer.model.unk_token == "w5"
+    assert own._tokenizer.model.unk_token == "w0"
+    assert copy_with_own_vocabulary(own) is not own
+    assert copy_with_own_vocabulary(None) is None
 
 
 def test_the_text_of_a_token_is_decoded_once():
