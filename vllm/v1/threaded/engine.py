@@ -65,6 +65,11 @@ class RequestQueue:
             place.message = message
             self._changed.notify()
 
+    def wait(self, timeout: float) -> None:
+        """Return as soon as the first entry is ready, or after `timeout` seconds."""
+        with self._changed:
+            self._changed.wait_for(lambda: not self.empty(), timeout)
+
     def empty(self) -> bool:
         # Only the engine takes messages out, and it is the one that asks.
         return not self._places or self._places[0].message is None
@@ -132,6 +137,19 @@ class ThreadedEngineCore(EngineCoreProc):
         except BaseException:  # noqa: BLE001 - also a panic in a Rust library
             self._handle_request_preproc_error(request)
             return EngineCoreRequestType.WAKEUP, None
+
+    def _process_engine_step(self) -> bool:
+        """EngineCoreProc sleeps for 1 ms after a step that starts nothing on the GPU,
+        to hand over the GIL. Often the step has returned a result, and the requests
+        that came meanwhile can start at once."""
+        outputs, model_executed = self.step_fn()
+        for output in outputs.items() if outputs else ():
+            self.output_queue.put_nowait(output)
+        self.post_step(model_executed)
+        if not model_executed and not outputs and self.scheduler.has_requests():
+            # They can not run yet, for example while their grammar is compiled.
+            self.input_queue.wait(0.001)
+        return model_executed
 
     def _send_finish_outputs_to_client(
         self, req_ids: list[str], client_index: int, finish_reason: FinishReason

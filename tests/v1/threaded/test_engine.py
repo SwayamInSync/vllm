@@ -5,6 +5,8 @@
 import asyncio
 import queue
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,7 +15,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 from vllm.v1.threaded.client import SpreadPrompts
-from vllm.v1.threaded.engine import RequestQueue
+from vllm.v1.threaded.engine import RequestQueue, ThreadedEngineCore
 
 from .utils import ApiServer, make_request, running_pool, until
 
@@ -43,6 +45,35 @@ def test_the_queue_keeps_the_order_of_arrival():
     while not requests.empty():
         taken.append(requests.get_nowait())
     assert [payload for _, payload in taken] == ["a", "b", ["b"]]
+
+
+def test_waiting_for_a_message_ends_when_it_is_ready():
+    messages, start = RequestQueue(), time.monotonic()
+    messages.wait(0.05)
+    assert time.monotonic() - start >= 0.05 and messages.empty()
+    place = messages.reserve()
+    threading.Timer(
+        0.05, messages.fill, (place, (EngineCoreRequestType.ADD, 1))
+    ).start()
+    messages.wait(10)
+    assert time.monotonic() - start < 5 and not messages.empty()
+
+
+@pytest.mark.parametrize(
+    "outputs, executed, waits",
+    [({0: "a result"}, False, False), (None, True, False), (None, False, True)],
+)
+def test_the_engine_only_waits_after_a_step_that_did_nothing(outputs, executed, waits):
+    calls, sent = [], []
+    core = SimpleNamespace(
+        step_fn=lambda: (outputs, executed),
+        post_step=lambda model_executed: None,
+        output_queue=SimpleNamespace(put_nowait=sent.append),
+        input_queue=SimpleNamespace(wait=calls.append),
+        scheduler=SimpleNamespace(has_requests=lambda: True),
+    )
+    assert ThreadedEngineCore._process_engine_step(core) is executed
+    assert bool(calls) == waits and len(sent) == len(outputs or ())
 
 
 def test_the_engine_goes_on_while_a_prompt_is_prepared(monkeypatch):
