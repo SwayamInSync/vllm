@@ -242,8 +242,8 @@ class CudaGraphManager:
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
-                        # torch's default capture stream is per process and lives
-                        # on the first GPU that captured.
+                        # torch's default stream for this lives on the first GPU
+                        # that captured.
                         with torch.cuda.graph(
                             graph, self.pool, stream=current_stream()
                         ):

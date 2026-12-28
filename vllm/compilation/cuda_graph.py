@@ -170,21 +170,18 @@ class CUDAGraphWrapper:
     _all_instances: ClassVar[weakref.WeakSet["CUDAGraphWrapper"]] = weakref.WeakSet()
 
     @classmethod
-    def clear_all_graphs(cls, device: Any = None) -> None:
-        """Clear captured graphs from all CUDAGraphWrapper instances.
+    def instances_of(cls, vllm_config: VllmConfig) -> list["CUDAGraphWrapper"]:
+        """The instances of one engine. A process can have several."""
+        return [
+            instance
+            for instance in list(cls._all_instances)
+            if instance.vllm_config.device_config is vllm_config.device_config
+        ]
 
-        If ``device`` is not None, only clear instances bound to that device.
-        Free-threaded in-process multi-engine serving builds several engines
-        (each on its own ``cuda:i``) in ONE process; a per-engine capture must
-        not wipe the graphs another engine already captured. Default (None)
-        keeps the stock single-process behavior of clearing everything.
-        """
-        for instance in list(cls._all_instances):
-            if (
-                device is not None
-                and instance.vllm_config.device_config.device != device
-            ):
-                continue
+    @classmethod
+    def clear_all_graphs(cls, vllm_config: VllmConfig) -> None:
+        """Clear captured graphs from all CUDAGraphWrapper instances of an engine."""
+        for instance in cls.instances_of(vllm_config):
             instance.clear_graphs()
 
     def __init__(

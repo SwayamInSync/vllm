@@ -261,15 +261,17 @@ class BreakableCUDAGraphWrapper:
     )
 
     @classmethod
-    def clear_all_graphs(cls, device: Any = None) -> None:
-        # See CUDAGraphWrapper.clear_all_graphs: ``device`` scopes the clear to
-        # one engine's device for free-threaded in-process multi-engine serving.
-        for instance in list(cls._all_instances):
-            if (
-                device is not None
-                and instance.vllm_config.device_config.device != device
-            ):
-                continue
+    def instances_of(cls, vllm_config: VllmConfig) -> list[BreakableCUDAGraphWrapper]:
+        """The instances of one engine. A process can have several."""
+        return [
+            instance
+            for instance in list(cls._all_instances)
+            if instance.vllm_config.device_config is vllm_config.device_config
+        ]
+
+    @classmethod
+    def clear_all_graphs(cls, vllm_config: VllmConfig) -> None:
+        for instance in cls.instances_of(vllm_config):
             instance.clear_graphs()
 
     def __init__(
