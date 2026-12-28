@@ -7,6 +7,7 @@
 # Licensed under The MIT License [see LICENSE for details]
 # --------------------------------------------------------
 from collections.abc import Iterable, Mapping, Sequence
+from copy import copy
 from typing import Annotated, Literal, TypeAlias
 
 import regex as re
@@ -180,7 +181,9 @@ class InternS1ProcessingInfo(BaseProcessingInfo):
     """ProcessingInfo for InternS1-style models."""
 
     def get_hf_processor(self, **kwargs: object) -> InternVLProcessor:
-        hf_processor = self.ctx.get_hf_processor(InternVLProcessor, **kwargs)
+        # The processor is cached, and prompts that are prepared at the same time can
+        # have different settings for videos.
+        hf_processor = copy(self.ctx.get_hf_processor(InternVLProcessor, **kwargs))
         hf_processor.video_processor = cached_video_processor_from_config(
             self.ctx.model_config,
             processor_cls=InternVLVideoProcessor,
