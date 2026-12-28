@@ -100,7 +100,6 @@ def configure_serving(args: argparse.Namespace) -> None:
         "VLLM_FT_ENCODE_THREADS": str(encode_threads),
         "VLLM_FT_MM_THREADS": str(mm_threads),
         "VLLM_FT_TOKENIZER_THREADLOCAL": "1",
-        "VLLM_FT_IMMORTALIZE": "1",
         "VLLM_FT_MODEL_THREAD": "0" if _uses_speculation(args) else "1",
     }
     if _torch_profiler(args, frontend=True):
