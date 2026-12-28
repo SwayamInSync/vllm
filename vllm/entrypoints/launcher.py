@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import contextlib
 import signal
 import socket
 from collections.abc import Callable
@@ -127,6 +128,8 @@ async def serve_http(
             shutdown_event.set()
 
         lifecycle.on_stop(stop)
+        # On the main thread, uvicorn would take the signals from the lifecycle's owner.
+        server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
 
     async def handle_shutdown() -> None:
         await shutdown_event.wait()

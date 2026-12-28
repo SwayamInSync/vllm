@@ -18,7 +18,8 @@ do the same work and pass references instead.
 
 - `layout` decides whether one process can serve a command line, and with how many
   threads.
-- `server` starts the API servers and stops them again.
+- `server` starts the API servers, the first of them on the main thread, and stops them
+  again.
 - `engine` runs `EngineCoreProc`'s own loop on a thread.
 - `executor` runs the model on another one, so that the next step can be scheduled
   meanwhile.

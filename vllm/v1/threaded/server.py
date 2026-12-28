@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any
 
@@ -121,7 +122,9 @@ def create_stat_loggers(
 
 
 class ApiServer:
-    """An API server with an event loop and a listening socket of its own."""
+    """An API server with an event loop and a listening socket of its own.
+
+    `run` serves on the thread that calls it, `start` on a new one."""
 
     def __init__(
         self,
@@ -134,6 +137,7 @@ class ApiServer:
         events: Events,
     ) -> None:
         self.error: BaseException | None = None
+        self.ended = threading.Event()
         self._index = index
         self._args = args
         self._listen_address = listen_address
@@ -143,9 +147,9 @@ class ApiServer:
         self._events = events
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop: Callable[[], None] | None = None
-        self.thread = threading.Thread(
-            target=self._run, name=f"api-server-{index}", daemon=True
-        )
+
+    def start(self) -> None:
+        threading.Thread(target=self.run, daemon=True).start()
 
     def request_stop(self) -> None:
         """Can be called from any thread, and more than once."""
@@ -163,9 +167,10 @@ class ApiServer:
     def on_stop(self, stop: Callable[[], None]) -> None:
         self._loop, self._stop = asyncio.get_running_loop(), stop
 
-    # On its own thread
+    # On the thread of its event loop
 
-    def _run(self) -> None:
+    def run(self) -> None:
+        threading.current_thread().name = f"api-server-{self._index}"
         try:
             uvloop.run(self._serve())
         except BaseException as exc:  # noqa: BLE001 - reported by the main thread
@@ -173,6 +178,7 @@ class ApiServer:
             self._all_ready.abort()
         finally:
             self._sock.close()
+            self.ended.set()
             self._events.send(Events.API_SERVER_ENDED)
 
     async def _serve(self) -> None:
@@ -232,7 +238,17 @@ def run_threaded_server(args: argparse.Namespace, layout: ThreadedLayout) -> Non
         sys.stdout.flush()
         os._exit(128 + signal.SIGTERM)
 
-    error = _wait_and_stop(api_servers, events, args.shutdown_timeout + _GRACE_S)
+    for server in api_servers[1:]:
+        server.start()
+    with ThreadPoolExecutor(1, "supervisor") as supervisor:
+        stopped = supervisor.submit(
+            _wait_and_stop, api_servers, events, args.shutdown_timeout + _GRACE_S
+        )
+        # This thread has made every module, class and function. Only the thread that
+        # made an object can count its references without atomic operations, so one API
+        # server is faster here than on a thread of its own.
+        api_servers[0].run()
+        error = stopped.result()
     if error is None and pool.engine_dead:
         error = EngineDeadError()
     listener.close()
@@ -313,8 +329,6 @@ def _start(
     ]
     signal.signal(signal.SIGTERM, lambda *_: events.send(Events.TERMINATE))
     signal.signal(signal.SIGINT, lambda *_: events.send(Events.INTERRUPT))
-    for server in api_servers:
-        server.thread.start()
     return pool, renderer, api_servers, events
 
 
@@ -326,7 +340,7 @@ def _wait_and_stop(
     for server in api_servers:
         server.request_stop()
     deadline = time.monotonic() + timeout
-    while any(server.thread.is_alive() for server in api_servers):
+    while not all(server.ended.is_set() for server in api_servers):
         event = events.wait(min(1.0, deadline - time.monotonic()))
         if event == Events.INTERRUPT:  # as uvicorn does for a second Ctrl-C
             _exit_now("it was interrupted again")
