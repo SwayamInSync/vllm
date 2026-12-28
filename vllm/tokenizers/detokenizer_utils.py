@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from weakref import WeakKeyDictionary
 
 from vllm.tokenizers import TokenizerLike
 
@@ -80,6 +81,11 @@ def convert_prompt_ids_to_tokens(
     return new_tokens, prefix_offset, read_offset
 
 
+# The text of each token that was decoded before, by tokenizer. Every request with
+# logprobs asks for the text of several tokens per step, and mostly for the same ones.
+_token_texts: WeakKeyDictionary[TokenizerLike, dict[int, str]] = WeakKeyDictionary()
+
+
 def convert_ids_list_to_tokens(
     tokenizer: TokenizerLike,
     token_ids: list[int],
@@ -94,12 +100,13 @@ def convert_ids_list_to_tokens(
       Python list of token string representations
 
     """
+    texts = _token_texts.setdefault(tokenizer, {})
     token_str_lst = []
     for token_id in token_ids:
-        # use default skip_special_tokens.
-        token_str = tokenizer.decode([token_id])
+        token_str = texts.get(token_id)
         if token_str is None:
-            token_str = ""
+            # use default skip_special_tokens.
+            token_str = texts[token_id] = tokenizer.decode([token_id]) or ""
         token_str_lst.append(token_str)
     return token_str_lst
 
