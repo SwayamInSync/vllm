@@ -27,7 +27,7 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import PreTrainedTokenizerFast
 
 from vllm import ft_config
-from vllm.compilation import decorators, kernel_launch
+from vllm.compilation import decorators
 from vllm.compilation.decorators import support_torch_compile
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
@@ -1719,29 +1719,6 @@ class _OnGpu(torch.Tensor):
     is_cuda = True
 
 
-def test_kernels_are_launched_with_addresses():
-    launcher = pytest.importorskip("torch._inductor.runtime.static_triton_launcher")
-    kernel_launch.pass_addresses_to_static_launcher()
-    kernel_launch.pass_addresses_to_static_launcher()  # once is enough
-    kernel = object.__new__(launcher.StaticallyLaunchedCudaKernel)
-    kernel.__dict__.update(
-        C_impl=_Launcher(),
-        function=1,
-        num_warps=4,
-        shared=0,
-        arg_tys="OOOlf",
-        has_global_scratch=True,
-        has_profile_scratch=False,
-    )
-    on_host = torch.ones(8)
-    on_gpu = torch.ones(8).as_subclass(_OnGpu)
-    kernel.run(1, 1, 1, 0, on_gpu, on_gpu[2:], on_host, 7, 0.5)
-    (args,) = kernel.C_impl.launched
-    assert args[:2] == (on_gpu.data_ptr(), on_gpu.data_ptr() + 8)
-    assert args[2] is on_host
-    assert args[3:] == (7, 0.5, None)
-
-
 class _Scaled(torch.Tensor):
     """Overrides a torch function, as quantized tensors do."""
 
@@ -1766,26 +1743,6 @@ def _vllm_parameter(data):
     return torch.nn.Parameter.__new__(BasevLLMParameter, data, requires_grad=False)
 
 
-@pytest.mark.parametrize(
-    "weight, checks",
-    [
-        (lambda d: torch.nn.Parameter(d, requires_grad=False), False),
-        (_vllm_parameter, False),
-        (lambda d: torch.nn.Parameter(d.as_subclass(_Scaled), False), True),
-        (lambda d: torch.nn.Parameter(d.as_subclass(_OnGpu), False), True),
-    ],
-)
-def test_only_plain_parameters_skip_the_torch_function_checks(weight, checks):
-    model = _Linear(weight(torch.eye(4)))
-    x = torch.arange(4.0)
-    expected = model(x)
-    for _ in range(2):
-        with kernel_launch.skip_torch_function_checks(model):
-            assert torch.equal(model(x), expected)
-    assert model.checked == [True, checks, checks]
-    assert torch._C._is_torch_function_enabled()
-
-
 def _compilable_linear():
     class Model(_Linear):
         def __init__(self):
@@ -1805,30 +1762,6 @@ def _config(mode):
             use_inductor_graph_partition=False,
         )
     )
-
-
-def test_models_skip_the_checks_compiled_and_in_eager_mode():
-    eager = _compilable_linear()(vllm_config=_config(CompilationMode.NONE))
-    eager(torch.ones(4))
-    assert eager.checked == [False]
-
-    compiled = _compilable_linear()(vllm_config=_config(CompilationMode.NONE))
-    compiled.do_not_compile = False
-    compiled.aot_compiled_fn = type(compiled).forward
-    compiled(torch.ones(4))
-    assert compiled.checked == [False]
-
-
-def test_compiled_models_pass_addresses_to_the_launcher(monkeypatch):
-    class Installed(Exception):
-        pass
-
-    def install():
-        raise Installed
-
-    monkeypatch.setattr(decorators, "pass_addresses_to_static_launcher", install)
-    with pytest.raises(Installed):
-        _compilable_linear()(vllm_config=_config(CompilationMode.VLLM_COMPILE))
 
 
 def test_engines_that_share_a_model_class_run_their_own_compiled_code():

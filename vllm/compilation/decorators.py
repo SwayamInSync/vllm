@@ -16,10 +16,6 @@ from torch._dynamo.symbolic_convert import InliningInstructionTranslator
 
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.kernel_launch import (
-    pass_addresses_to_static_launcher,
-    skip_torch_function_checks,
-)
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import (
     CompilationMode,
@@ -400,7 +396,6 @@ def _support_torch_compile(
         if self.do_not_compile:
             return
 
-        pass_addresses_to_static_launcher()
         self._dynamic_arg_dims = dynamic_arg_dims
 
         self.was_aot_compile_fn_loaded_from_disk = False
@@ -508,11 +503,8 @@ def _support_torch_compile(
         # torch.compiler.is_compiling() means we are inside the compilation
         # e.g. TPU has the compilation logic in model runner, so we don't
         # need to compile the model inside.
-        if torch.compiler.is_compiling():
+        if self.do_not_compile or torch.compiler.is_compiling():
             return self.forward(*args, **kwargs)
-        if self.do_not_compile:
-            with skip_torch_function_checks(self):
-                return self.forward(*args, **kwargs)
 
         # If skip_compiled is set, bypass compiled model call. This is used e.g. for
         # enc-dec models where tensor shapes/types vary across invocations, preventing
@@ -524,10 +516,7 @@ def _support_torch_compile(
         # The partition wrapper must be active at runtime for CUDA graph
         # capture to work correctly with inductor graph partitioning.
         if getattr(self, "aot_compiled_fn", None) is not None:
-            with (
-                maybe_use_cudagraph_partition_wrapper(self.vllm_config),
-                skip_torch_function_checks(self),
-            ):
+            with maybe_use_cudagraph_partition_wrapper(self.vllm_config):
                 return self.aot_compiled_fn(self, *args, **kwargs)
 
         ds_type = self.compilation_config.dynamic_shapes_config.type
@@ -560,8 +549,7 @@ def _support_torch_compile(
 
             # Hash-level dir; shared across ranks on the same node.
             self.compilation_config.local_cache_dir = cache_dir
-            dev = torch.accelerator.current_device_index()
-            inductor_cache = os.path.join(cache_dir, f"inductor_cache_dev{dev}")
+            inductor_cache = os.path.join(cache_dir, "inductor_cache")
             os.makedirs(inductor_cache, exist_ok=True)
             # Process-wide: post-load execution, CUDA-graph capture, and later
             # autotune/recompile all need to write under {hash}/inductor_cache/.
@@ -571,8 +559,7 @@ def _support_torch_compile(
 
             rank = self.vllm_config.parallel_config.rank
             dp_rank = self.vllm_config.parallel_config.data_parallel_index
-            cache_dir = os.path.join(cache_dir,
-                                     f"rank_{rank}_{dp_rank}_dev{dev}")
+            cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}")
             aot_compilation_path = os.path.join(cache_dir, "model")
             if not envs.VLLM_DISABLE_COMPILE_CACHE:
                 loaded_fn = _try_load_aot_compiled_fn(self, aot_compilation_path)
