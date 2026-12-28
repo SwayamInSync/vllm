@@ -10,7 +10,7 @@ from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.outputs import LogprobsTensors, SamplerOutput
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.ops.bad_words import apply_bad_words
-from vllm.v1.sample.ops.logprobs import batched_count_greater_than
+from vllm.v1.sample.ops.logprobs import count_greater_than
 from vllm.v1.sample.ops.penalties import apply_all_penalties
 from vllm.v1.sample.ops.topk_topp_sampler import TopKTopPSampler
 
@@ -211,7 +211,7 @@ class Sampler(nn.Module):
         # compiled batched_count_greater_than. See gather_logprobs for context.
         torch._dynamo.decorators.mark_unbacked(logprobs, 0)
         torch._dynamo.decorators.mark_unbacked(sampled_logprobs, 0)
-        token_ranks = batched_count_greater_than(logprobs, sampled_logprobs)
+        token_ranks = count_greater_than(logprobs, sampled_logprobs)
 
         return LogprobsTensors(
             logprob_token_ids=token_ids_tensor.to(torch.int32),
@@ -339,7 +339,7 @@ class Sampler(nn.Module):
         # batch_size transitions from 1 to >=2.
         torch._dynamo.decorators.mark_unbacked(logprobs, 0)
         torch._dynamo.decorators.mark_unbacked(token_logprobs, 0)
-        token_ranks = batched_count_greater_than(logprobs, token_logprobs)
+        token_ranks = count_greater_than(logprobs, token_logprobs)
 
         # Concatenate together with the topk.
         indices = torch.cat((token_ids, topk_indices), dim=1)

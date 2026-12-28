@@ -2,57 +2,65 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Some utilities for logprobs, including logits."""
 
-import sys
+import sysconfig
 
 import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
-# Every call into a torch.compile'd function installs and removes Dynamo's
-# interpreter-wide frame evaluator, and free-threaded CPython stops all threads
-# for each change. Free-threaded builds count with a plain Triton kernel instead.
-_FREE_THREADED = not getattr(sys, "_is_gil_enabled", lambda: True)()
+_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 
 if HAS_TRITON:
 
     @triton.jit
-    def _count_ge_kernel(
-        x_ptr, v_ptr, out_ptr, n_cols, stride_xr, stride_xc, stride_vr, BLOCK: tl.constexpr
+    def _count_greater_than_kernel(
+        output_ptr,
+        x_ptr,
+        x_stride,
+        values_ptr,
+        values_stride,
+        num_columns,
+        BLOCK_SIZE: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
-        v = tl.load(v_ptr + row * stride_vr)
-        acc = tl.zeros([BLOCK], dtype=tl.int32)
-        for start in range(0, n_cols, BLOCK):
-            offs = start + tl.arange(0, BLOCK)
-            mask = offs < n_cols
-            xv = tl.load(x_ptr + row * stride_xr + offs * stride_xc, mask=mask, other=0.0)
-            acc += ((xv >= v) & mask).to(tl.int32)
-        tl.store(out_ptr + row, tl.sum(acc, axis=0).to(tl.int64))
+        x_row_ptr = x_ptr + row * x_stride
+        value = tl.load(values_ptr + row * values_stride)
+        count = 0
+        for start in range(0, num_columns, BLOCK_SIZE):
+            offsets = start + tl.arange(0, BLOCK_SIZE)
+            in_row = offsets < num_columns
+            x = tl.load(x_row_ptr + offsets, mask=in_row, other=0.0)
+            count += tl.sum(((x >= value) & in_row).to(tl.int32))
+        tl.store(output_ptr + row, count)
 
 
-def _batched_count_ge_triton(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-    out = torch.empty(x.shape[0], dtype=torch.int64, device=x.device)
-    if x.shape[0]:
-        _count_ge_kernel[(x.shape[0],)](
-            x, values, out, x.shape[1], x.stride(0), x.stride(1), values.stride(0),
-            BLOCK=1024,
+def count_greater_than(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """`batched_count_greater_than` for code that several threads can run.
+
+    Every call into a function that `torch.compile` made installs a frame evaluator for
+    the whole interpreter and removes it again. Free-threaded Python stops all threads
+    each time. https://github.com/pytorch/pytorch/pull/209595 removes the reason for
+    this kernel, which gives the same result."""
+    if not (_FREE_THREADED and HAS_TRITON and x.is_cuda and x.stride(1) == 1):
+        return batched_count_greater_than(x, values)
+
+    counts = torch.empty(x.shape[0], dtype=torch.int64, device=x.device)
+    if x.shape[0] > 0:
+        _count_greater_than_kernel[(x.shape[0],)](
+            counts,
+            x,
+            x.stride(0),
+            values,
+            values.stride(0),
+            x.shape[1],
+            BLOCK_SIZE=8192,
         )
-    return out
-
-
-def batched_count_greater_than(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-    if _FREE_THREADED and HAS_TRITON and x.is_cuda:
-        assert x.dim() == 2 and values.shape == (x.shape[0], 1)
-        assert values.dtype == x.dtype
-        return _batched_count_ge_triton(x, values)
-    return _batched_count_greater_than_compiled(x, values)
+    return counts
 
 
 @torch.compile(backend=current_platform.simple_compile_backend)
-def _batched_count_greater_than_compiled(
-    x: torch.Tensor, values: torch.Tensor
-) -> torch.Tensor:
+def batched_count_greater_than(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
     """
     Counts elements in each row of x that are greater than the corresponding
     value in values.  Use torch.compile to generate an optimized kernel for

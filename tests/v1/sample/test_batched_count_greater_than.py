@@ -3,10 +3,12 @@
 """Test that batched_count_greater_than does not trigger 0/1 specialization
 recompiles when batch_size varies."""
 
+import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm.v1.sample.ops.logprobs import batched_count_greater_than
+from vllm.v1.sample.ops import logprobs
+from vllm.v1.sample.ops.logprobs import batched_count_greater_than, count_greater_than
 from vllm.v1.sample.sampler import Sampler
 
 DEVICE = current_platform.device_type
@@ -21,7 +23,7 @@ def test_batched_count_greater_than_correctness():
     torch.testing.assert_close(result, expected)
 
 
-def test_gather_logprobs_no_recompile():
+def test_gather_logprobs_no_recompile(monkeypatch):
     """Sampler.gather_logprobs with batch_size=1 then 2 must not recompile.
 
     This guards against 0/1 specialization: dynamo normally specializes on
@@ -29,6 +31,7 @@ def test_gather_logprobs_no_recompile():
     The mark_unbacked calls in gather_logprobs prevent this.
     """
     torch._dynamo.reset()
+    monkeypatch.setattr(logprobs, "_FREE_THREADED", False)
 
     compile_count = 0
     orig_backend = current_platform.simple_compile_backend
@@ -89,3 +92,18 @@ def test_gather_logprobs_no_recompile():
         logprobs_module.batched_count_greater_than = orig_fn
         sampler_module.batched_count_greater_than = orig_fn
         torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(1, 1), (3, 100), (7, 8192), (2, 151936), (0, 50)])
+def test_count_greater_than_gives_the_same(monkeypatch, shape, dtype):
+    # Also the kernel for free-threaded Python, where there is a GPU.
+    monkeypatch.setattr(logprobs, "_FREE_THREADED", True)
+    x = torch.randn(shape, device=DEVICE, dtype=dtype).round(decimals=1)  # with ties
+    x[:, ::7] = float("-inf")
+    x[:, 5::11] = float("inf")
+    values = x.gather(-1, torch.randint(shape[1], (shape[0], 1), device=DEVICE))
+    expected = (x >= values).sum(-1)
+    assert torch.equal(count_greater_than(x, values), expected)
+    # Rows that do not follow each other in memory
+    assert torch.equal(count_greater_than(x[::2], values[::2]), expected[::2])
