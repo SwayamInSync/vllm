@@ -16,7 +16,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     QueryLenSupport,
 )
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.torch_utils import is_quantized_kv_cache
+from vllm.utils.torch_utils import PerDevice, is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionLayer,
@@ -96,10 +96,12 @@ class FlashInferMLABackend(MLACommonBackend):
         return "HND"
 
 
-g_fi_workspace = torch.zeros(
-    FLASHINFER_MLA_WORKSPACE_BUFFER_SIZE,
-    dtype=torch.uint8,
-    device="cuda",
+g_fi_workspaces = PerDevice(
+    lambda: torch.zeros(
+        FLASHINFER_MLA_WORKSPACE_BUFFER_SIZE,
+        dtype=torch.uint8,
+        device="cuda",
+    )
 )
 
 
@@ -148,7 +150,7 @@ class FlashInferMLAImpl(MLACommonImpl[MLACommonMetadata]):
                 "FlashInferMLAImpl"
             )
 
-        self._workspace_buffer = g_fi_workspace
+        self._workspace_buffer = g_fi_workspaces.get()
         self.bmm1_scale: float | None = None
         self.bmm2_scale: float | None = None
 

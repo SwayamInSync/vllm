@@ -26,7 +26,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     get_mla_dims,
 )
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.torch_utils import is_quantized_kv_cache
+from vllm.utils.torch_utils import PerDevice, is_quantized_kv_cache
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -235,18 +235,14 @@ class FlashInferMLASparseMetadataBuilder(
         )
 
 
-# Workspace buffer per GPU (lazily initialized)
-_fi_sparse_workspaces: dict[torch.device, torch.Tensor] = {}
-
-
-def _get_workspace_buffer(device: torch.device) -> torch.Tensor:
-    if device not in _fi_sparse_workspaces:
-        _fi_sparse_workspaces[device] = torch.zeros(
-            FLASHINFER_MLA_SPARSE_WORKSPACE_BUFFER_SIZE,
-            dtype=torch.uint8,
-            device=device,
-        )
-    return _fi_sparse_workspaces[device]
+# Workspace buffer (lazily initialized)
+_fi_sparse_workspaces = PerDevice(
+    lambda: torch.zeros(
+        FLASHINFER_MLA_SPARSE_WORKSPACE_BUFFER_SIZE,
+        dtype=torch.uint8,
+        device="cuda",
+    )
+)
 
 
 class FlashInferMLASparseImpl(SparseMLAAttentionImpl[FlashInferMLASparseMetadata]):
@@ -336,7 +332,7 @@ class FlashInferMLASparseImpl(SparseMLAAttentionImpl[FlashInferMLASparseMetadata
         )
 
         if self._workspace_buffer is None:
-            self._workspace_buffer = _get_workspace_buffer(q.device)
+            self._workspace_buffer = _fi_sparse_workspaces.get()
 
         if self.bmm1_scale is None:
             self.bmm1_scale = self.scale

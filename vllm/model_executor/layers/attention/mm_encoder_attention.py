@@ -28,6 +28,7 @@ from vllm.utils.flashinfer import (
     is_flashinfer_cudnn_fp8_prefill_attn_supported,
 )
 from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import PerDevice
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.ops.vit_attn_wrappers import (
@@ -165,20 +166,19 @@ FLASHINFER_MAX_SEQLEN_BUCKETS = [
     128 * 1024,
 ]
 
-# Workspace buffer for FlashInfer CuDNN backend, by GPU
+# Workspace buffer for FlashInfer CuDNN backend
 FLASHINFER_CUDNN_WORKSPACE_SIZE_BYTES = 128 * 1024 * 1024
-_flashinfer_workspace_buffers: dict[int, torch.Tensor] = {}
+_flashinfer_workspace_buffers = PerDevice(
+    lambda: torch.zeros(
+        FLASHINFER_CUDNN_WORKSPACE_SIZE_BYTES,
+        dtype=torch.uint8,
+        device="cuda",
+    )
+)
 
 
 def _get_flashinfer_workspace_buffer() -> torch.Tensor:
-    device = torch.cuda.current_device()
-    if device not in _flashinfer_workspace_buffers:
-        _flashinfer_workspace_buffers[device] = torch.zeros(
-            FLASHINFER_CUDNN_WORKSPACE_SIZE_BYTES,
-            dtype=torch.uint8,
-            device="cuda",
-        )
-    return _flashinfer_workspace_buffers[device]
+    return _flashinfer_workspace_buffers.get()
 
 
 def add_padding_to_seqlens(

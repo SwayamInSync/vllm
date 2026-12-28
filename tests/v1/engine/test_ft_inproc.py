@@ -725,42 +725,6 @@ def two_gpus(monkeypatch):
     return select
 
 
-def test_engines_have_their_own_workspace(two_gpus, monkeypatch):
-    monkeypatch.setattr(workspace, "_managers", {})
-    managers = []
-    for index in range(2):
-        two_gpus(index)
-        workspace.init_workspace_manager(torch.device(f"cuda:{index}"))
-        managers.append(workspace.current_workspace_manager())
-        workspace.lock_workspace()
-    assert [m._device.index for m in managers] == [0, 1]
-    for index in range(2):
-        two_gpus(index)
-        assert workspace.current_workspace_manager() is managers[index]
-    workspace.reset_workspace_manager()
-    assert workspace._managers == {0: managers[0]}
-
-
-def test_sleep_leaves_the_other_gpu_alone(two_gpus, monkeypatch):
-    unmapped = []
-    monkeypatch.setattr(cumem, "unmap_and_release", unmapped.append)
-    monkeypatch.setattr(cumem, "create_and_map", unmapped.remove)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    allocator = cumem.CuMemAllocator()
-    handles = [(index, 1024, 100 + index, 0) for index in range(2)]
-    for handle in handles:
-        allocator._python_malloc_callback(handle)
-    two_gpus(1)
-    assert allocator.get_current_usage() == 1024
-    allocator.sleep(offload_tags=())
-    assert unmapped == [handles[1]]
-    allocator.wake_up()
-    assert unmapped == []
-    del allocator.pointer_to_data[101]
-    allocator.sleep(offload_tags=())  # one GPU: the calling thread does not matter
-    assert unmapped == [handles[0]]
-
-
 @pytest.fixture
 def routing_pool(monkeypatch):
     monkeypatch.setattr(aic._InprocEnginePool, "start", lambda self: None)

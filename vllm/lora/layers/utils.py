@@ -11,17 +11,15 @@ from vllm import envs
 from vllm.model_executor.layers.fused_moe.fused_moe import try_get_optimal_moe_config
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
+from vllm.utils.torch_utils import PerDevice
 
-_lora_aux_cuda_streams: dict[int, torch.cuda.Stream] = {}
+_lora_aux_cuda_streams = PerDevice(lambda: torch.cuda.Stream())
 
 
 def _get_lora_aux_cuda_stream() -> torch.cuda.Stream | None:
-    if not envs.VLLM_LORA_ENABLE_DUAL_STREAM or not current_platform.is_cuda_alike():
+    if not envs.VLLM_LORA_ENABLE_DUAL_STREAM:
         return None
-    device = torch.cuda.current_device()
-    if device not in _lora_aux_cuda_streams:
-        _lora_aux_cuda_streams[device] = torch.cuda.Stream()
-    return _lora_aux_cuda_streams[device]
+    return _lora_aux_cuda_streams.get() if current_platform.is_cuda_alike() else None
 
 
 class LoRAMappingType(Enum):

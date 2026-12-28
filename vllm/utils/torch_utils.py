@@ -7,7 +7,7 @@ import platform
 import random
 import threading
 from collections.abc import Callable, Collection
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import numpy as np
 import numpy.typing as npt
@@ -724,27 +724,40 @@ def current_stream() -> torch.cuda.Stream:
     return _current_stream_tls.value
 
 
+class PerDevice(Generic[T]):
+    """Something that is needed once per GPU, such as scratch memory or a stream.
+
+    It is created when a GPU uses it for the first time. A process can have several
+    engines, each on a GPU of its own and on a thread for which that is the current
+    device."""
+
+    def __init__(self, create: Callable[[], T]) -> None:
+        self._create = create
+        self._values: dict[int, T] = {}
+
+    def get(self) -> T:
+        device = torch.accelerator.current_device_index()
+        if device not in self._values:
+            self._values[device] = self._create()
+        return self._values[device]
+
+
 # Global auxiliary stream for running operations in background streams.
-# We have a single auxiliary stream per GPU to avoid an explosion of streams
-# for every layer (and make profiling look sane).
+# We have single global auxiliary stream per GPU to avoid an explosion of
+# streams for every layer (and make profiling look sane).
 #
 # aux_stream() is currently used for:
 #   - MoE shared_expert overlap with router
-_aux_streams: dict[int, torch.cuda.Stream] = {}
+_aux_streams = PerDevice(lambda: torch.cuda.Stream())
 
 
 def aux_stream() -> torch.cuda.Stream | None:
     """
-    Ensures aux_stream is initialized only once per GPU
+    Ensures aux_stream is initialized only once
     """
     from vllm.platforms import current_platform
 
-    if not current_platform.is_cuda_alike():
-        return None
-    device = torch.cuda.current_device()
-    if device not in _aux_streams:
-        _aux_streams[device] = torch.cuda.Stream()
-    return _aux_streams[device]
+    return _aux_streams.get() if current_platform.is_cuda_alike() else None
 
 
 def weak_ref_tensor(tensor: Any) -> Any:

@@ -43,6 +43,7 @@ from vllm.utils.flashinfer import (
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import (
+    PerDevice,
     canonicalize_singleton_dim_strides,
     is_quantized_kv_cache,
     is_strictly_contiguous,
@@ -84,17 +85,15 @@ FP4_DTYPE = torch.uint8
 
 logger = init_logger(__name__)
 
-# By GPU
-trtllm_gen_workspace_buffers: dict[int, torch.Tensor] = {}
+trtllm_gen_workspace_buffers = PerDevice(
+    lambda: torch.zeros(
+        envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE, dtype=torch.uint8, device="cuda"
+    )
+)
 
 
 def _get_trtllm_gen_workspace_buffer():
-    device = torch.cuda.current_device()
-    if device not in trtllm_gen_workspace_buffers:
-        trtllm_gen_workspace_buffers[device] = torch.zeros(
-            envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE, dtype=torch.uint8, device="cuda"
-        )
-    return trtllm_gen_workspace_buffers[device]
+    return trtllm_gen_workspace_buffers.get()
 
 
 @triton.jit
