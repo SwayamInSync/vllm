@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
 import copy
-import os
 import queue
-import threading
 from pathlib import Path
 from typing import TypeAlias, TypeVar
 
+from tokenizers import Tokenizer
+from tokenizers.models import BPE, WordLevel, WordPiece
 from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from vllm.transformers_utils.config import get_sentence_transformer_tokenizer_config
@@ -24,17 +24,45 @@ class ThreadSafeHFTokenizerMixin:
     pass
 
 
+def _copy_for_one_thread(tokenizer: PreTrainedTokenizerFast) -> PreTrainedTokenizerFast:
+    """A copy with truncation and padding settings of its own, which calls change.
+
+    The vocabulary is shared with the original. A deep copy of it takes half a second
+    and 150 MB for a tokenizer like Qwen3's."""
+    original: Tokenizer = tokenizer._tokenizer
+    model = original.model
+    # Unigram models have a cache behind a lock.
+    if not isinstance(model, (BPE, WordLevel, WordPiece)):
+        return copy.deepcopy(tokenizer)
+
+    backend = Tokenizer(model)
+    for part in ("normalizer", "pre_tokenizer", "post_processor", "decoder"):
+        if (value := getattr(original, part)) is not None:
+            setattr(backend, part, value)
+    added_tokens = original.get_added_tokens_decoder()
+    for _, token in sorted(added_tokens.items()):
+        add = backend.add_special_tokens if token.special else backend.add_tokens
+        add([token])
+    if backend.get_added_tokens_decoder() != added_tokens:
+        return copy.deepcopy(tokenizer)
+
+    # copy.copy would build the caches of CachedTokenizer again.
+    result = object.__new__(type(tokenizer))
+    result.__dict__.update(tokenizer.__dict__, _tokenizer=backend)
+    return result
+
+
 def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
     """
     If `tokenizer` is a `PreTrainedTokenizerFast`, modify the tokenizer
     in-place to make the public interface thread-safe by routing calls
-    through a deep-copied tokenizer pool.
+    through a pool of copies.
 
     Note that:
     - Only ``TokenizerLike``'s public interface is thread-safe.
       This doesn't include ``_tokenizer`` property nor any mutation
       methods like ``add_special_tokens`` or ``add_tokens``.
-    - Adjacent method calls could happen on different deep copies.
+    - Adjacent method calls could happen on different copies.
     """
     if not isinstance(tokenizer, PreTrainedTokenizerFast) or isinstance(
         tokenizer, ThreadSafeHFTokenizerMixin
@@ -45,39 +73,15 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
 
     tokenizer_pool: queue.Queue[PreTrainedTokenizerFast] = queue.Queue()
     for _ in range(copies):
-        tokenizer_pool.put(copy.deepcopy(og_tokenizer))
-
-    # Free-threaded fast path (gated, default-off): when a small fixed set of
-    # long-lived worker threads drives detokenization (the FT sharded frontend
-    # and the serialization pool), routing every public call through a shared
-    # ``queue.Queue`` uses a mutex-protected ``get_nowait``/``put`` pair. The
-    # unbounded put cannot block on capacity, but it still acquires the mutex and
-    # issues a condition notify. Profiling found this put was the hottest raw
-    # line on the shard threads. Under free-threading, give each thread a private
-    # tokenizer copy (``threading.local``) and avoid the shared queue. Each copy
-    # is retained for that thread's lifetime, plus the original pool copies.
-    # The measured worker set is fixed; generic use has no global copy cap.
-    # Copies can become stale if the wrapped tokenizer is mutated after first use.
-    # Off by default; when unset the shared-pool behaviour is preserved exactly.
-    _use_threadlocal = (
-        int(os.environ.get("VLLM_FT_TOKENIZER_THREADLOCAL", "0") or "0") > 0
-    )
-    _tls = threading.local()
+        tokenizer_pool.put(_copy_for_one_thread(og_tokenizer))
 
     @contextlib.contextmanager
     def _borrow_from_pool():
-        if _use_threadlocal:
-            tok = getattr(_tls, "tok", None)
-            if tok is None:
-                tok = copy.deepcopy(og_tokenizer)
-                _tls.tok = tok
-            yield tok
-            return
         try:
             tok = tokenizer_pool.get_nowait()
             yield tok
         except queue.Empty:
-            tok = copy.deepcopy(og_tokenizer)
+            tok = _copy_for_one_thread(og_tokenizer)
             yield tok
         finally:
             tokenizer_pool.put(tok)

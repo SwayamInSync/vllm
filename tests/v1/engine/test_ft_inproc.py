@@ -1431,27 +1431,6 @@ def test_the_port_stays_closed_until_the_api_servers_listen():
         sock.close()
 
 
-def test_output_threads_copy_the_tokenizer_before_the_first_batch(monkeypatch):
-    monkeypatch.setenv("VLLM_FT_TOKENIZER_THREADLOCAL", "1")
-    monkeypatch.setenv("VLLM_FT_THREADED_OUTPUT", "1")
-    monkeypatch.setenv("VLLM_FT_OUTPUT_THREADS", "3")
-    tokenizer = word_tokenizer()
-    maybe_make_thread_pool(tokenizer, 1)
-    copied_by = []
-    deepcopy = hf_tokenizers.copy.deepcopy
-
-    def record(x):
-        copied_by.append(threading.get_ident())
-        return deepcopy(x)
-
-    monkeypatch.setattr(hf_tokenizers.copy, "deepcopy", record)
-    processor = OutputProcessor(tokenizer, log_stats=False)
-    processor.prepare_threads()
-    processor._ft_pool.shutdown()
-    # Each by the thread that uses it: another thread's copy is about 5% slower.
-    assert len(set(copied_by)) == 3
-
-
 @pytest.fixture
 def text_renderers(monkeypatch):
     """The renderers of two API servers, whose prompts two threads tokenize."""
