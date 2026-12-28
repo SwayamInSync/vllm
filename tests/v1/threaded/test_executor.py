@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.compilation.piecewise_backend import as_plain_tensors
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import GrammarOutput, NewRequestData
@@ -171,3 +172,19 @@ def test_vllm_s_parameters_are_plain_tensors_for_torch():
     has_override = torch.overrides.has_torch_function
     assert has_override((weight,)) == has_override((plain,))
     assert type(weight + 1) is torch.Tensor
+
+
+def test_compiled_code_gets_plain_tensors():
+    class Override(torch.nn.Parameter):
+        """Another library's parameter, which is not vLLM's to replace."""
+
+    weight = torch.Tensor._make_subclass(BasevLLMParameter, torch.zeros(2, 2))
+    other = torch.Tensor._make_subclass(Override, torch.zeros(2))
+    hidden = torch.zeros(2)
+    plain = as_plain_tensors((weight, other, hidden, 5))
+    assert type(plain[0]) is torch.Tensor
+    assert plain[1] is other and plain[2] is hidden and plain[3] == 5
+    weight.fill_(1)  # an update in place, and one that replaces the memory
+    assert plain[0].sum() == 4
+    weight.data = torch.full((2, 2), 3.0)
+    assert as_plain_tensors((weight,))[0].sum() == 12

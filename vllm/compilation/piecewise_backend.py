@@ -19,6 +19,7 @@ from vllm.compilation.backends import VllmBackend
 from vllm.config import VllmConfig
 from vllm.config.utils import Range
 from vllm.logger import init_logger
+from vllm.model_executor.parameter import BasevLLMParameter
 
 logger = init_logger(__name__)
 
@@ -74,6 +75,20 @@ def create_concrete_args(graph: fx.GraphModule, size: int) -> list[Any]:
             else:
                 args.append(val)
     return args
+
+
+def as_plain_tensors(args: tuple[Any, ...]) -> list[Any]:
+    """Replace vLLM's parameters by plain tensors with the same memory.
+
+    PyTorch looks up in each operation whether the class of a parameter overrides it.
+    vLLM's classes only add what loading the weights needs, and compiled code has no
+    use for that. On free-threaded Python these lookups make engines that share a
+    process wait for each other."""
+    with torch._C.DisableTorchFunctionSubclass():  # reading `data` is an operation too
+        return [
+            arg.data if issubclass(type(arg), BasevLLMParameter) else arg
+            for arg in args
+        ]
 
 
 @dataclasses.dataclass
@@ -377,4 +392,4 @@ class PiecewiseBackend:
             "PiecewiseBackend.__init__. "
             f"range_entry={range_entry.compile_range}"
         )
-        return range_entry.runnable(*args)
+        return range_entry.runnable(*as_plain_tensors(args))
