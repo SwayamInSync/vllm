@@ -197,6 +197,10 @@ PyMODINIT_FUNC PyInit_spinloop(void) {
     if (state != NULL) {
       determine_cpu_support(state);
     }
+#ifdef Py_GIL_DISABLED
+    // The state does not change any more.
+    PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED);
+#endif
   }
   return m;
 }

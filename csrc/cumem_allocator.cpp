@@ -56,9 +56,11 @@ extern "C" {
 
 #include <sys/types.h>
 
-char error_msg[10240];  // 10KB buffer to store error messages
+// Each thread has its own error: the engines of a process can use their GPUs at
+// the same time.
+thread_local char error_msg[10240];  // 10KB buffer to store error messages
 CUresult no_error = CUresult(0);
-CUresult error_code = no_error;  // store error code
+thread_local CUresult error_code = no_error;  // store error code
 
 #define CUDA_CHECK(condition)                                           \
   do {                                                                  \
@@ -748,6 +750,10 @@ PyMODINIT_FUNC PyInit_cumem_allocator(void) {
   if (!module) {
     return NULL;
   }
+#ifdef Py_GIL_DISABLED
+  // The callbacks are set once, at the start, and only read afterwards.
+  PyUnstable_Module_SetGIL(module, Py_MOD_GIL_NOT_USED);
+#endif
   return module;
 }
 }  // extern "C"
