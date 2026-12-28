@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextlib import nullcontext
 from typing import Literal
 
 import torch
+from torch._C._profiler import _ExperimentalConfig
 from typing_extensions import override
 
 from vllm.config import ProfilerConfig
@@ -164,7 +166,9 @@ class TorchProfilerWrapper(WorkerProfiler):
         local_rank: int,
         activities: list[TorchProfilerActivity],
         on_trace_ready: Callable[[torch.profiler.profile], None] | None = None,
+        all_threads: bool = False,
     ) -> None:
+        """`all_threads` also records what other threads than the caller's run."""
         super().__init__(profiler_config)
 
         self.local_rank = local_rank
@@ -215,14 +219,25 @@ class TorchProfilerWrapper(WorkerProfiler):
                     profiler_config.active_iterations,
                 )
 
+        with_stack = profiler_config.torch_profiler_with_stack
+        if with_stack and not getattr(sys, "_is_gil_enabled", lambda: True)():
+            logger.warning_once(
+                "Profiling without Python stacks: PyTorch can only record them "
+                "with the GIL."
+            )
+            with_stack = False
+
         self.profiler = torch.profiler.profile(
             activities=[TorchProfilerActivityMap[activity] for activity in activities],
             schedule=profiler_schedule,
             record_shapes=profiler_config.torch_profiler_record_shapes,
             profile_memory=profiler_config.torch_profiler_with_memory,
-            with_stack=profiler_config.torch_profiler_with_stack,
+            with_stack=with_stack,
             with_flops=profiler_config.torch_profiler_with_flops,
             on_trace_ready=trace_handler,
+            experimental_config=(
+                _ExperimentalConfig(profile_all_threads=True) if all_threads else None
+            ),
         )
 
         # Track if we're using a schedule (need to call step())

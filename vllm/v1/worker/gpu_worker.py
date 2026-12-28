@@ -902,6 +902,7 @@ class Worker(WorkerBase):
                         worker_name=trace_name,
                         local_rank=self.local_rank,
                         activities=["CPU", "CUDA"],
+                        all_threads=self.vllm_config.threaded_layout is not None,
                     )
                     logger.debug(
                         "Starting torch profiler with trace name: %s", trace_name
