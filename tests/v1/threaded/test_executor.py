@@ -161,6 +161,8 @@ def test_backports_are_for_one_version_of_torch(monkeypatch):
     monkeypatch.setattr(torch, "__version__", "2.11.1+cu130")
     torch_backports.install(2)
     assert calls == [(), (2,)]
+    torch_backports.install(1)  # one engine also launches kernels
+    assert calls == [(), (2,), ()]
 
 
 def test_vllm_s_parameters_are_plain_tensors_for_torch():

@@ -267,8 +267,7 @@ class EnginePool:
         return config
 
     def start(self) -> None:
-        if len(self.engines) > 1:
-            torch_backports.install(len(self.engines))
+        torch_backports.install(len(self.engines))
         # One after another: some state is still global while a model is loaded, for
         # example the default data type.
         for engine in self.engines:

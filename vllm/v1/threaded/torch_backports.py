@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fixes from newer PyTorch versions that several engines in one process need.
+"""Fixes from newer PyTorch versions that engines on threads of one process need.
 
 Each one says which versions it is for, does nothing in others, and can be deleted
 when vLLM requires a version that has it."""
@@ -39,7 +39,8 @@ def install(engines: int) -> None:
         )
         return
     _launch_kernels_without_lookups()
-    _share_compiled_functions(engines)
+    if engines > 1:
+        _share_compiled_functions(engines)
 
 
 def _launch_kernels_without_lookups() -> None:
@@ -48,9 +49,10 @@ def _launch_kernels_without_lookups() -> None:
     A step without a CUDA graph launches each kernel from Python. PyTorch's launcher
     then asks every tensor for `data_ptr`, with a new string each time. CPython keeps
     such lookups in a cache that all threads share and compares the names by address,
-    so each lookup misses and replaces an entry of another engine, which only that
-    engine's thread may free. The engines wait for each other thousands of times per
-    step. The launcher also takes addresses, and those need no lookup."""
+    so each lookup misses, takes the slow way and replaces an entry. That makes a step
+    of a single engine a tenth longer. With several engines the entry often belongs to
+    another one, and only that engine's thread may free it, so they also wait for each
+    other. The launcher takes addresses as well, and those need no lookup."""
     StaticallyLaunchedCudaKernel.run = _run_kernel_with_addresses  # type: ignore[method-assign]
 
 
