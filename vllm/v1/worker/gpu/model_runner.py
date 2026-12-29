@@ -418,6 +418,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.parallel_config.tensor_parallel_size,
             self.kv_cache_config,
             self.max_num_reqs,
+            prefer_full=True,
         )
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,

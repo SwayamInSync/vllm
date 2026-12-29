@@ -4,6 +4,7 @@
 import functools
 import gc
 import itertools
+import math
 import threading
 import time
 from collections import defaultdict
@@ -11,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
-from functools import reduce
+from functools import partial, reduce
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, cast
 
 import numpy as np
@@ -26,7 +27,13 @@ from vllm.compilation.breakable_cudagraph import (
     is_breakable_cudagraph_enabled,
 )
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cuda_graph import (
+    CUDAGraphStat,
+    CUDAGraphWrapper,
+    keep_useful_capture_sizes,
+    launch_time,
+    replay_time,
+)
 from vllm.compilation.monitor import set_cudagraph_capturing_enabled
 from vllm.config import (
     CompilationMode,
@@ -806,6 +813,7 @@ class GPUModelRunner(
 
         # Cudagraph dispatcher for runtime cudagraph dispatching.
         self.cudagraph_dispatcher = CudagraphDispatcher(self.vllm_config)
+        self._useless_graph_sizes_dropped = False
 
         self.mm_budget = (
             MultiModalBudget(self.vllm_config, self.mm_registry)
@@ -6184,7 +6192,10 @@ class GPUModelRunner(
 
         kv_cache_spec = self.get_kv_cache_spec()
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, kv_cache_spec)
-        min_blocks = self.compilation_config.max_cudagraph_capture_size or 1
+        # One block for each request that a graph can hold
+        min_blocks = min(
+            self.compilation_config.max_cudagraph_capture_size or 1, self.max_num_reqs
+        )
 
         # Temporarily change num_gpu_blocks_override to allocate a minimal KV cache
         saved_override = self.cache_config.num_gpu_blocks_override
@@ -6268,6 +6279,7 @@ class GPUModelRunner(
 
         saved_num_cudagraph_captured = compilation_counter.num_cudagraph_captured
 
+        self._drop_useless_graph_sizes()
         capture_descs = self.cudagraph_dispatcher.get_capture_descs()
 
         total_graphs = sum(len(descs) for _, descs in capture_descs)
@@ -6367,6 +6379,62 @@ class GPUModelRunner(
 
         return int(total_estimate)
 
+    def _drop_useless_graph_sizes(self) -> None:
+        if (
+            not self.compilation_config.cudagraph_for_every_step
+            or self._useless_graph_sizes_dropped
+        ):
+            return
+        self._useless_graph_sizes_dropped = True
+        dispatcher = self.cudagraph_dispatcher
+        mode = dispatcher.cudagraph_mode.mixed_mode()
+        num_active_loras = max(
+            (desc.num_active_loras for desc in dispatcher.cudagraph_keys[mode]),
+            default=0,
+        )
+
+        def measure(num_tokens: int) -> tuple[float, float]:
+            if mode != CUDAGraphMode.PIECEWISE:
+                return 0.0, math.inf  # this model runner has no large full graphs
+            run = partial(
+                self._dummy_run,
+                num_tokens,
+                allow_microbatching=False,
+                skip_eplb=True,
+                remove_lora=False,
+                num_active_loras=num_active_loras,
+            )
+            seconds_to_launch = launch_time(
+                partial(run, cudagraph_runtime_mode=CUDAGraphMode.NONE)
+            )
+            run(cudagraph_runtime_mode=mode, is_graph_capturing=True)
+            return seconds_to_launch, replay_time(
+                partial(run, cudagraph_runtime_mode=mode)
+            )
+
+        wrappers: list[Any] = [
+            *CUDAGraphWrapper.instances_of(self.vllm_config),
+            *BreakableCUDAGraphWrapper.instances_of(self.vllm_config),
+        ]
+        pools = [wrapper.graph_pool for wrapper in wrappers]
+        temporary_pool = current_platform.graph_pool_handle()
+        for wrapper in wrappers:
+            wrapper.graph_pool = temporary_pool
+        set_cudagraph_capturing_enabled(True)
+        with graph_capture(device=self.device):
+            keep_useful_capture_sizes(self.vllm_config, measure)
+        set_cudagraph_capturing_enabled(False)
+        for wrapper, pool in zip(wrappers, pools):
+            wrapper.clear_graphs()
+            wrapper.graph_pool = pool
+        self.maybe_remove_all_loras(self.lora_config)
+
+        for keys in dispatcher.cudagraph_keys.values():
+            keys.clear()
+        dispatcher.initialize_cudagraph_keys(
+            dispatcher.cudagraph_mode, self.uniform_decode_query_len
+        )
+
     @instrument(span_name="Capture model")
     def capture_model(self) -> int:
         if self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
@@ -6406,6 +6474,7 @@ class GPUModelRunner(
         compilation_counter.num_gpu_runner_capture_triggers += 1
 
         start_time = time.perf_counter()
+        self._drop_useless_graph_sizes()
 
         # Trigger CUDA graph capture for specific shapes.
         # Capture the large shapes first so that the smaller shapes

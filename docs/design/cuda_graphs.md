@@ -57,6 +57,18 @@ While cascade attention is not cudagraph compatible, it is now compatible with a
 !!! note
     Not all CUDA Graph modes are compatible with every attention backend. We automatically "downgrade" modes to the closest supported mode. For example, if a backend only supports CUDA Graphs for pure decode/uniform batches, we convert `FULL` to `FULL_AND_PIECEWISE` if piecewise compilation is enabled, and `FULL_DECODE_ONLY` otherwise.
 
+### Which steps get a graph
+
+Python launches each GPU operation of a step that has no graph. This takes about the same time for a hundred tokens as for thousands. On a small model or a fast GPU it is longer than the GPU's own work, so the GPU waits, and with it every request in the step. Chats that run beside short prompts notice it most, because then nearly every step contains a prompt.
+
+If no option about graphs is set, `cudagraph_for_every_step` is therefore on:
+
+* Sizes up to 512 tokens always get a graph.
+* For larger sizes, up to `max_num_batched_tokens`, the engine measures at start whether the launch or the GPU is the limit, beginning with the smallest. It records graphs up to the size at which the GPU becomes the limit. Beyond that a graph would make a step slower, because it always runs its full size. On a large model the first measurement ends the search.
+* With the V2 model runner, `FULL` is used instead of `FULL_AND_PIECEWISE` if the attention backend supports it for all batches. Then Python does not launch the attention either.
+
+It is off for mixture-of-experts models and with speculative decoding. To turn it off otherwise, pass `-cc.cudagraph_for_every_step=False`, or set `cudagraph_mode`, `cudagraph_capture_sizes` or `max_cudagraph_capture_size`.
+
 ## Detailed Design
 
 ### Overview

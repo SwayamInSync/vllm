@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, NamedTuple
 
 import torch
@@ -10,6 +11,12 @@ import torch.nn as nn
 from tqdm import tqdm
 
 from vllm.compilation.counter import compilation_counter
+from vllm.compilation.cuda_graph import (
+    TIMED_PROMPT_TOKENS,
+    keep_useful_capture_sizes,
+    launch_time,
+    replay_time,
+)
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import (
@@ -204,6 +211,8 @@ class CudaGraphManager:
             BatchExecutionDescriptor, CapturedAttentionState
         ] = {}
         with graph_capture(device=self.device):
+            if self.compilation_config.cudagraph_for_every_step:
+                self._drop_useless_sizes(create_forward_fn)
             # Capture in order: PIECEWISE first, then FULL. PIECEWISE has larger
             # activations so FULL activations should fit in already allocated
             # buffers in the graph pool.
@@ -258,6 +267,42 @@ class CudaGraphManager:
         self._graphs_captured = True
         return captured_attn_states
 
+    def _free_outputs(self) -> None:
+        """Free the buffers that are as large as the first size that ran."""
+
+    def _drop_useless_sizes(
+        self,
+        create_forward_fn: Callable[
+            [BatchExecutionDescriptor],
+            tuple[Callable[[CUDAGraphMode], None], CapturedAttentionState],
+        ],
+    ) -> None:
+        mode = self.cudagraph_mode.mixed_mode()
+        descs = {desc.num_tokens: desc for desc in self._capture_descs.get(mode, ())}
+        if not descs:
+            return
+
+        def measure(num_tokens: int) -> tuple[float, float]:
+            self._free_outputs()
+            num_reqs = min(num_tokens // TIMED_PROMPT_TOKENS, self.max_num_reqs)
+            forward_fn, _ = create_forward_fn(
+                replace(descs[num_tokens], num_reqs=num_reqs)
+            )
+            without_graph = partial(forward_fn, CUDAGraphMode.NONE)
+            seconds_to_launch = launch_time(without_graph)
+            if mode == CUDAGraphMode.PIECEWISE:
+                forward_fn(mode)
+                return seconds_to_launch, replay_time(partial(forward_fn, mode))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=current_stream()):
+                without_graph()
+            return seconds_to_launch, replay_time(graph.replay)
+
+        keep_useful_capture_sizes(self.vllm_config, measure)
+        self._free_outputs()
+        self._candidates, self._capture_descs = [], {}
+        self._init_candidates()
+
     def dispatch(
         self,
         num_reqs: int,
@@ -305,6 +350,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
+
+    def _free_outputs(self) -> None:
+        self.hidden_states = None
+        self.aux_hidden_states = []
+        self.intermediate_tensors = None
 
     def capture(
         self,

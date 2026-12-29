@@ -93,6 +93,7 @@ def test_graphs_are_captured_on_the_engines_own_stream(monkeypatch):
     monkeypatch.setattr(gu, "current_stream", lambda: "own stream")
     manager = object.__new__(gu.CudaGraphManager)
     manager.device, manager.pool, manager.graphs = "cuda:1", None, {}
+    manager.compilation_config = SimpleNamespace(cudagraph_for_every_step=False)
     desc = gu.BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1
     )

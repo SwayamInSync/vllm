@@ -428,10 +428,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     aot_schedule = False
 
         max_num_splits = 0  # 0 means use FA3's heuristics, not CG compatible
+        # Not known in __init__, as large sizes may have been dropped since.
+        max_cudagraph_size = self.compilation_config.max_cudagraph_capture_size
         if (
             self.use_full_cuda_graph
-            and self.max_cudagraph_size is not None
-            and num_actual_tokens <= self.max_cudagraph_size
+            and max_cudagraph_size is not None
+            and num_actual_tokens <= max_cudagraph_size
         ):
             # NOTE(woosuk): Setting num_splits > 1 may increase the memory
             # usage, because the intermediate buffers of size [num_splits,

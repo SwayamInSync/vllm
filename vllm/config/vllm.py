@@ -1111,6 +1111,8 @@ class VllmConfig:
         # but before fusion defaults are applied as those may depend on op priority.
         self.kernel_config.set_platform_defaults(self)
 
+        self._set_cudagraph_for_every_step()
+
         default_config = OPTIMIZATION_LEVEL_TO_CONFIG[self.optimization_level]
         self._apply_optimization_level_defaults(default_config)
         if self.kernel_config.enable_flashinfer_autotune is None:
@@ -1598,6 +1600,26 @@ class VllmConfig:
                     f" got {max_num_batched_tokens=} and {max_num_scheduled_tokens=}."
                 )
 
+    def _set_cudagraph_for_every_step(self) -> None:
+        config = self.compilation_config
+        # Draft models have graphs of their own, and a mixture of experts tunes its
+        # kernels for every size up to the largest graph. Neither is supported yet.
+        supported = self.speculative_config is None and not (
+            self.model_config is not None and self.model_config.is_moe
+        )
+        if config.cudagraph_for_every_step is None:
+            config.cudagraph_for_every_step = (
+                supported
+                and config.cudagraph_mode is None
+                and config.cudagraph_capture_sizes is None
+                and config.max_cudagraph_capture_size is None
+            )
+        elif config.cudagraph_for_every_step and not supported:
+            raise ValueError(
+                "cudagraph_for_every_step is not supported with speculative decoding "
+                "or for mixture-of-experts models."
+            )
+
     def _set_cudagraph_sizes(self):
         """
         vLLM defines the default candidate list of batch sizes for CUDA graph
@@ -1658,9 +1680,17 @@ class VllmConfig:
                     and self.speculative_config.num_speculative_tokens
                 ):
                     decode_query_len += self.speculative_config.num_speculative_tokens
-                max_cudagraph_capture_size = min(
-                    self.scheduler_config.max_num_seqs * decode_query_len * 2, 512
-                )
+                if self.compilation_config.cudagraph_for_every_step:
+                    # As many tokens as the requests can have, at most one step's
+                    max_cudagraph_capture_size = min(
+                        self.scheduler_config.max_num_batched_tokens,
+                        self.scheduler_config.max_num_seqs
+                        * self.model_config.max_model_len,
+                    )
+                else:
+                    max_cudagraph_capture_size = min(
+                        self.scheduler_config.max_num_seqs * decode_query_len * 2, 512
+                    )
             max_num_tokens = self.scheduler_config.max_num_batched_tokens
             max_cudagraph_capture_size = min(max_num_tokens, max_cudagraph_capture_size)
 
@@ -1699,9 +1729,18 @@ class VllmConfig:
                     )
                 if max_cudagraph_capture_size >= 256:
                     # Step size 16 for larger batch sizes
-                    cudagraph_capture_sizes += list(
-                        range(256, max_cudagraph_capture_size + 1, 16)
-                    )
+                    last = max_cudagraph_capture_size
+                    if self.compilation_config.cudagraph_for_every_step:
+                        last = min(last, 512)
+                    cudagraph_capture_sizes += list(range(256, last + 1, 16))
+                    # Beyond that eight sizes for each doubling, so that at most an
+                    # eighth of a step is padding.
+                    while last < max_cudagraph_capture_size:
+                        end = min(2 * last, max_cudagraph_capture_size)
+                        cudagraph_capture_sizes += list(
+                            range(last + last // 8, end + 1, last // 8)
+                        )
+                        last *= 2
                 # ensure max_num_tokens is captured if within max capture size
                 if (
                     max_num_tokens <= max_cudagraph_capture_size

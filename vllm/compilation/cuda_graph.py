@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
+import statistics
+import time
 import weakref
 from collections import Counter
 from collections.abc import Callable
@@ -16,6 +18,7 @@ from vllm.compilation.counter import compilation_counter
 from vllm.compilation.monitor import validate_cudagraph_capturing_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.device_communicators.pynccl_allocator import set_graph_pool_id
+from vllm.distributed.parallel_state import get_dp_group, get_world_group
 from vllm.forward_context import (
     BatchDescriptor,
     get_forward_context,
@@ -140,6 +143,87 @@ class CUDAGraphOptions:
     debug_log_enable: bool = True
     gc_disable: bool = False
     weak_ref_output: bool = True
+
+
+# Steps of up to this many tokens always have a graph.
+ALWAYS_RECORDED_TOKENS = 512
+# The prompts of the steps that are timed, to decide about larger ones.
+TIMED_PROMPT_TOKENS = 32
+
+
+def launch_time(run_step: Callable[[], Any]) -> float:
+    """Seconds that Python needs to launch a step without a graph."""
+    run_step()  # the first run also compiles and allocates
+    return _median_time(run_step, wait_for_gpu=False)
+
+
+def replay_time(replay: Callable[[], Any]) -> float:
+    """Seconds that the GPU needs for a recorded step."""
+    return _median_time(replay, wait_for_gpu=True)
+
+
+def _median_time(run_step: Callable[[], Any], wait_for_gpu: bool) -> float:
+    seconds = []
+    for _ in range(5):
+        torch.accelerator.synchronize()
+        begin = time.perf_counter()
+        run_step()
+        if wait_for_gpu:
+            torch.accelerator.synchronize()
+        seconds.append(time.perf_counter() - begin)
+    return statistics.median(seconds)
+
+
+def keep_useful_capture_sizes(
+    vllm_config: VllmConfig, measure: Callable[[int], tuple[float, float]]
+) -> None:
+    """Drop the graph sizes for which the GPU is the limit, not the launch.
+
+    `measure` returns `launch_time` and `replay_time` for a number of tokens. Beyond the
+    limit a graph makes a step slower, because it always runs its full size.
+    """
+    config = vllm_config.compilation_config
+    sizes = config.cudagraph_capture_sizes or []
+    large = [size for size in sizes if size > ALWAYS_RECORDED_TOKENS]
+
+    def is_useful(index: int) -> bool:
+        seconds_to_launch, seconds_to_run = measure(large[index])
+        return _all_ranks_agree(vllm_config, seconds_to_run < seconds_to_launch)
+
+    # Start with the smallest: on a large model that is the only one to try.
+    useful, step = 0, 1
+    while useful < len(large) and is_useful(min(useful + step, len(large)) - 1):
+        useful, step = min(useful + step, len(large)), 2 * step
+    too_large = min(useful + step, len(large))
+    while too_large - useful > 1:
+        middle = (useful + too_large) // 2
+        if is_useful(middle - 1):
+            useful = middle
+        else:
+            too_large = middle
+    if useful == len(large):
+        return
+    config.cudagraph_capture_sizes = sizes[: len(sizes) - len(large) + useful]
+    config.max_cudagraph_capture_size = config.cudagraph_capture_sizes[-1]
+    logger.info(
+        "No CUDA graphs for steps of more than %d tokens: there the GPU is the limit, "
+        "not the launch.",
+        config.max_cudagraph_capture_size,
+    )
+
+
+def _all_ranks_agree(vllm_config: VllmConfig, useful: bool) -> bool:
+    """Whether a graph is useful on every rank. All must run a step in the same way."""
+    groups = [get_world_group()]
+    if vllm_config.parallel_config.data_parallel_size > 1:
+        groups.append(get_dp_group())
+    vote = torch.tensor([useful], dtype=torch.int32)
+    for group in groups:
+        if group.world_size > 1:
+            torch.distributed.all_reduce(
+                vote, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+            )
+    return bool(vote.item())
 
 
 class CUDAGraphWrapper:

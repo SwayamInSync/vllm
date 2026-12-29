@@ -623,6 +623,22 @@ class CompilationConfig:
     Warning: This flag is new and subject to change in addition
     more modes may be added.
     """
+    cudagraph_for_every_step: bool = None  # type: ignore[assignment]
+    """Record graphs for steps of all sizes, not only for small ones.
+
+    Python launches each GPU operation of a step without a graph, which takes about as
+    long for a hundred tokens as for thousands. On a small model or a fast GPU this is
+    longer than the GPU's work, and all requests in the step wait for it.
+
+    When the engine starts, it measures up to which size a graph is useful, at most up
+    to `max_num_batched_tokens`. Beyond that the GPU is the limit, not the launch, and
+    no graphs are recorded. A large model stops at the first size that it tries.
+
+    The V2 model runner records the whole step in one graph, attention included, if the
+    attention backend supports that.
+
+    - None (default): on if no other option about the mode or sizes of graphs is set,
+      except for mixture-of-experts models and with speculative decoding."""
     cudagraph_num_of_warmups: int = 0
     """Number of warmup runs for cudagraph.
     It means the first several runs will be treated as warmup runs.
@@ -874,6 +890,7 @@ class CompilationConfig:
         "level",
         "mode",
         "cudagraph_mode",
+        "cudagraph_for_every_step",
         "max_cudagraph_capture_size",
         "use_inductor_graph_partition",
         "ir_enable_torch_wrap",
@@ -1324,6 +1341,7 @@ class CompilationConfig:
         kv_cache_config: "KVCacheConfig | None" = None,
         max_num_reqs: int | None = None,
         is_profiling: bool = False,
+        prefer_full: bool = False,
     ) -> CUDAGraphMode:
         from vllm.v1.attention.backend import AttentionCGSupport
 
@@ -1331,6 +1349,14 @@ class CompilationConfig:
         if cudagraph_mode is None or cudagraph_mode == CUDAGraphMode.NONE:
             self.cudagraph_mode = CUDAGraphMode.NONE
             return CUDAGraphMode.NONE
+
+        if (
+            prefer_full
+            and self.cudagraph_for_every_step
+            and cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
+            and min_cg_support == AttentionCGSupport.ALWAYS
+        ):
+            cudagraph_mode = CUDAGraphMode.FULL
 
         # Check cudagraph for mixed batch is supported
         if (
