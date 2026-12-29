@@ -45,6 +45,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
             }
             self.copy_event.record(copy_stream)
 
+    def is_ready(self) -> bool:
+        return self.copy_event.query()
+
     def get_output(self) -> ModelRunnerOutput:
         self.copy_event.synchronize()
 
@@ -91,6 +94,9 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
             else:
                 self.is_valid_cpu = None
             self.copy_event.record(copy_stream)
+
+    def is_ready(self) -> bool:
+        return self.copy_event.query()
 
     def get_output(self) -> ModelRunnerOutput:
         pooler_output = list(self.pooler_output_cpu.unbind(dim=0))

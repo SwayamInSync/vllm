@@ -283,6 +283,9 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
             )
             self.async_copy_ready_event.record()
 
+    def is_ready(self) -> bool:
+        return self.async_copy_ready_event.query()
+
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
 
@@ -391,6 +394,9 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
                 finished_mask=finished_mask,
             )
             self.async_copy_ready_event.record()
+
+    def is_ready(self) -> bool:
+        return self.async_copy_ready_event.query()
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.

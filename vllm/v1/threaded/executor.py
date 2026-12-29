@@ -23,6 +23,10 @@ from vllm.v1.serial_utils import run_method
 # Workers of several GPUs wait in the same way, see SpinCondition in shm_broadcast.py.
 _POLL_S = 0.05
 
+# How long the engine sleeps between two looks at the GPU. CUDA's own wait looks all the
+# time, which slows down the threads that launch steps and answer requests.
+_GPU_POLL_S = 50e-6
+
 
 class ModelThread:
     """Runs calls one after another on a thread of its own."""
@@ -88,6 +92,8 @@ class StepFuture(Future):
             try:
                 output = self._call.result()
                 if isinstance(output, AsyncModelRunnerOutput):
+                    while not output.is_ready():
+                        time.sleep(_GPU_POLL_S)
                     output = output.get_output()
                 self.set_result(output if self._single_value else [output])
             except Exception as exc:

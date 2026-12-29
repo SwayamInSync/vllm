@@ -5,7 +5,7 @@
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 
 import numpy as np
@@ -24,6 +24,7 @@ from vllm.v1.threaded import torch_backports
 from vllm.v1.threaded.executor import (
     ModelThread,
     ModelThreadExecutor,
+    StepFuture,
     executor_class_for,
 )
 
@@ -68,6 +69,25 @@ def executor(monkeypatch):
     yield result
     result.shutdown()
     assert not result.model_thread._thread.is_alive()
+
+
+def test_the_engine_sleeps_until_the_gpu_has_finished(monkeypatch):
+    looks = iter([False, False, True])
+
+    class OnTheGPU(Output):
+        def is_ready(self):
+            return next(looks)
+
+        def get_output(self):
+            assert next(looks, None) is None  # it never waits inside
+            return "tokens"
+
+    sleeps = []
+    monkeypatch.setattr(executor_module, "time", SimpleNamespace(sleep=sleeps.append))
+    call = Future()
+    call.set_result(OnTheGPU())
+    assert StepFuture(call, single_value=True).result() == "tokens"
+    assert len(sleeps) == 2
 
 
 def test_the_model_is_built_and_run_on_one_thread(executor):

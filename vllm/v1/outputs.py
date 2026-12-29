@@ -292,6 +292,10 @@ class AsyncModelRunnerOutput(ABC):
         """
         pass
 
+    def is_ready(self) -> bool:
+        """Whether the GPU has finished, for callers that want to wait themselves."""
+        return True
+
 
 @dataclass
 class DraftTokenIds:
