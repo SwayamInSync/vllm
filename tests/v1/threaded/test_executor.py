@@ -5,6 +5,7 @@
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import numpy as np
@@ -188,3 +189,27 @@ def test_compiled_code_gets_plain_tensors():
     assert plain[0].sum() == 4
     weight.data = torch.full((2, 2), 3.0)
     assert as_plain_tensors((weight,))[0].sum() == 12
+
+
+def test_compiled_functions_work_while_another_engine_compiles(monkeypatch):
+    config = torch._dynamo.config
+    for name in ("recompile_limit", "error_on_nested_fx_trace"):
+        monkeypatch.setattr(config, name, getattr(config, name))
+    monkeypatch.setattr(torch_backports, "_set_lru_cache", lambda on: None)
+    torch_backports._share_compiled_functions(2)
+    tracing, done = threading.Event(), threading.Event()
+
+    def slow(x):
+        tracing.set()
+        done.wait(10)
+        return x + 1
+
+    helper = torch.compile(lambda x: x * 2, backend="eager")
+    with ThreadPoolExecutor(1) as pool:
+        trace = pool.submit(torch.fx.symbolic_trace, slow)
+        assert tracing.wait(10)
+        try:
+            assert helper(torch.tensor(3)) == 6
+        finally:
+            done.set()
+        trace.result(10)

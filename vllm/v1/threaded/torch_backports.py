@@ -64,6 +64,12 @@ def _share_compiled_functions(engines: int) -> None:
     several threads the list can turn into a circle, and one of them searches it for
     ever. Without reordering the list only changes when a version is added, usually
     while the engines warm up one after another. Each engine needs its own versions, so
-    there must be room for more of them."""
+    there must be room for more of them.
+
+    A helper that is compiled while the engines serve sets a flag for all threads, and
+    calls of compiled functions on other threads would fail until it is done. They run
+    the original function instead. The flag belongs to one thread since
+    https://github.com/pytorch/pytorch/pull/168999, merged in July 2026."""
     _set_lru_cache(False)
     torch._dynamo.config.recompile_limit *= engines
+    torch._dynamo.config.error_on_nested_fx_trace = False
